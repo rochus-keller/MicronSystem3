@@ -1,0 +1,9 @@
+module Boot [level=5] // mounts the boot volumes of the statically linked system
+
+
+import Modules, EMMCDisks, OFSDiskVolumes, OFSAosFiles, OFSBoot
+
+begin
+  Modules.Register("Boot", nil)
+  OFSBoot.OpenVolumes()
+end Boot.

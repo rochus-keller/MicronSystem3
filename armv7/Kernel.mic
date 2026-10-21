@@ -1,0 +1,825 @@
+(*
+ * Port of the ETH Native Oberon System 3 v2.3.7 i386 kernel to ARMv7.
+ * for QEMU raspi2b / Raspberry Pi 3B (32-bit)
+ * Migrated from OberonSystem3Native.
+ *
+ * (c) 2026 Rochus Keller <mailto:me@rochus-keller.ch>
+ *
+ * GNU General Public License Usage
+ * This file may be used under the terms of the GNU General Public
+ * License (GPL) versions 2.0 or 3.0 as published by the Free Software
+ * Foundation and appearing in the file LICENSE.GPL included in
+ * the packaging of this file. Please review the following information
+ * to ensure GNU General Public Licensing requirements will be met:
+ * http://www.fsf.org/licensing/licenses/info/GPLv2.html and
+ * http://www.gnu.org/copyleft/gpl.html.
+ *)
+ 
+ module Kernel [level=1] 
+
+import SYS, MIC, Heaps
+
+const
+  TimeUnit* = 1000 // ticks per second, see GetTimer
+  LittleEndian* = true
+  LsbIs0* = true
+
+  peri = sigc(03F000000H) // the peripherals of the BCM2836/2837
+  sysTimerLo = peri + 03004H // the free running counter of the system timer, 1 MHz
+  gpioFuncSel1 = peri + 0200004H
+  pl011Data = peri + 0201000H
+  pl011Flag = peri + 0201018H
+  pl011Ctrl = peri + 0201030H
+  auxEnables = peri + 0215004H
+  miniData = peri + 0215040H
+  miniFlag = peri + 0215054H
+  mboxRead = peri + 00B880H
+  mboxStatus = peri + 00B898H
+  mboxWrite = peri + 00B8A0H
+  mboxFull = sigc(080000000H)
+  mboxEmpty = sigc(040000000H)
+  mboxChanProp = 8 // the property tag channel of the VideoCore
+  CortexA53 = 0D030H // MIDR part number of the Raspi 3B and Zero 2
+
+  ImageBase = 010000H // the load address of kernel7.img
+  ImageEndAdr = 8 // boot.s leaves the end of the image here
+  IrqStackSize = 010000H
+  StackSize = 040000H
+  RamLim = sigc(03C000000H) // the cacheable part of the memory map ends here
+
+  L1Entries = 4096 // one section descriptor per megabyte of the address space
+  L1Section = 2 // bits 1:0 = 10, section descriptor
+  SectAP = 0C00H // AP = 11, full access
+  SectNormal = 0100CH // TEX = 001, C = 1, write-back write-allocate, shareable
+  SectNormalNC = 01000H // TEX = 001, C = 0, non-cacheable
+  SectDevice = 4 // TEX = 000, B = 1, device memory
+  SectShared = 010000H
+
+  FBWidthReq = 1024
+  FBHeightReq = 768
+  FBDepthReq = 32
+
+  LogLen = 8192 
+  NofConfig = 16
+
+type
+  AnyPtr* = Heaps.AnyPtr
+  AnyPtrPtr = pointer to AnyPtr 
+  Int32Ptr = pointer to int32 
+  CharArrPtr = pointer to array of char
+  Int32ArrPtr = pointer to array of int32
+
+  Name* = array 32 of char
+  Proc* = procedure()
+
+  Cmd* = record
+    name*: Name
+    adr*: Proc 
+  end
+  Cmds* = pointer to array of Cmd
+
+  ArrayPtr* = pointer to array of int32
+
+  ExportPtr* = pointer to ExportDesc
+  ExportDesc* = record
+    fp*, adr*: int32
+    nofExp*: int16
+    dsc*: pointer to ExportDescArray
+  end
+  ExportDescArray* = array of ExportDesc
+
+  Module* = pointer to ModuleDesc
+  ModuleDesc* = record
+    next*: Module
+    name*: Name
+    init*, trapped*: boolean
+    refcnt*: int32
+    sb*: AnyPtr
+    entries*: pointer to array of AnyPtr
+    cmds*: Cmds
+    ptrTab*, tdescs*: pointer to array of AnyPtr
+    imports*: pointer to array of Module
+    data*, code*, refs*: pointer to array of char
+    publics*, privates*: int32
+    nofimp*: int16
+    import_*: ArrayPtr
+    nofstrc*: int16
+    struct*: ArrayPtr
+    nofreimp*: int16
+    reimp*: ArrayPtr
+    export*: ExportDesc
+    term*: Proc
+  end
+
+  TrapHandler* = procedure(err: int32; fp: AnyPtr; pc: int32; pf: int32)
+  Finalizer* = Heaps.Finalizer
+
+  MilliTimer* = record
+    target*: int32
+  end
+
+  Allocator* = procedure(size: int32): AnyPtr 
+
+var
+  version*: array 32 of char
+  modules*: Module 
+  StackOrg*: int32
+  copro*: boolean 
+  break*: boolean
+  shutdown*: int32
+  ticks*: int32
+  EnableGC*, DisableGC*: Proc
+  timerProc*: Proc
+
+  NofSectors*: int32
+  MemLim*: int32
+
+  clockTime, clockDate: int32
+
+  log: array LogLen of char // the ring buffer of the kernel log
+  logHead, logTail, logMark: int32
+
+  cfgName: array NofConfig of Name // the configuration strings, see GetConfig
+  cfgVal: array NofConfig of array 64 of char
+  nofCfg: int32
+
+  trapHandler: TrapHandler
+  loopProc: Proc
+  termHandler: array 32 of Proc
+  nofTerm: int32
+
+  unknownName: Name
+  unknownCode: array 4 of char
+  unknownMod: ModuleDesc
+
+  l1Buf: array 32768 of char // the section table of the MMU, aligned to 16 KB
+  l1Base: int32
+  mboxBuf: array 256 of char // the property tag message of the VideoCore, aligned to 64 bytes
+
+  fbAdr, fbWidth, fbHeight, fbDepth, fbStride, fbSize: int32
+
+
+procedure wordAt(adr: int32): Int32Ptr inline
+begin
+  return cast(Int32Ptr, ptroff(AnyPtr{0}, adr))
+end wordAt
+
+procedure GetWord*(adr: int32): int32 inline
+begin
+  return wordAt(adr)^
+end GetWord
+
+procedure PutWord*(adr, val_: int32) inline
+begin
+  wordAt(adr)^ := val_
+end PutWord
+
+procedure Dsb*() inline
+begin
+  putreg(80, 0u4)
+end Dsb
+
+procedure Isb() inline
+begin
+  putreg(81, 0u4)
+end Isb
+
+procedure Dmb*() inline
+begin
+  putreg(82, 0u4)
+end Dmb
+
+procedure CleanDCacheLine(adr: int32) inline
+begin
+  putreg(70, usig(adr)) // clean and invalidate the line of the address
+end CleanDCacheLine
+
+procedure InvalidateDCacheLine(adr: int32) inline
+begin
+  putreg(71, usig(adr))
+end InvalidateDCacheLine
+
+procedure FlushDCache*(adr, size_: int32)
+  var end_: int32
+begin
+  end_ := adr + size_
+  while adr < end_ do
+    CleanDCacheLine(adr)
+    inc(adr, 32)
+  end
+  Dsb()
+end FlushDCache
+
+procedure InvalidateDCache*(adr, size_: int32)
+  var end_: int32
+begin
+  end_ := adr + size_
+  adr := band(adr, bnot(31i4))
+  while adr < end_ do
+    InvalidateDCacheLine(adr)
+    inc(adr, 32)
+  end
+  Dsb()
+end InvalidateDCache
+
+procedure align(adr, bound: int32): int32
+begin
+  return band(adr + bound - 1, bnot(bound - 1))
+end align
+
+
+procedure HeapSize*(): int32 inline
+begin
+  return Heaps.HeapSize()
+end HeapSize
+
+procedure Available*(): int32 inline
+begin
+  return Heaps.Available()
+end Available
+
+procedure Used*(): int32 inline
+begin
+  return Heaps.Used()
+end Used
+
+procedure GC*()
+begin
+  Heaps.GC()
+end GC
+
+procedure LargestAvailable*(): AnyPtr
+begin
+  return Heaps.LargestAvailable()
+end LargestAvailable
+
+procedure NewSys*(p: ^AnyPtr; size_: int32)
+  // an untraced block for a port module
+begin
+  Heaps.NewSys(p, size_)
+end NewSys
+
+procedure RegisterObject*(obj: AnyPtr; fin: Finalizer; basic: boolean)
+begin
+  Heaps.RegisterObject(obj, fin, basic)
+end RegisterObject
+
+procedure FinalizeAll*()
+begin
+  Heaps.FinalizeAll()
+end FinalizeAll
+
+procedure FinalizeModule*(m: Module)
+begin
+  if (m # nil) & (m.term # nil) then
+    m.term()
+  end
+end FinalizeModule
+
+procedure WriteChar*(c: char)
+begin
+  MIC.Char(c) 
+  log[logHead] := c
+  logHead := (logHead + 1) mod LogLen
+  if logHead = logTail then
+    logTail := (logTail + 1) mod LogLen 
+    if logMark = logTail then
+      logMark := (logMark + 1) mod LogLen
+    end
+  end
+end WriteChar
+
+procedure WriteString*(const s: pointer to array of char)
+  var i: int32
+begin
+  i := 0
+  while s[i] # 0X do
+    WriteChar(s[i])
+    inc(i)
+  end
+end WriteString
+
+procedure WriteLn*()
+begin
+  WriteChar(0DX)
+  WriteChar(0AX)
+end WriteLn
+
+procedure Hello*(const s: pointer to array of char)
+begin
+  WriteString(s)
+  WriteLn()
+end Hello
+
+procedure WriteInt*(x, w: int32)
+  var buf: array 12 of char
+    i, n: int32
+    neg: boolean
+begin
+  neg := x < 0
+  if neg then
+    n := -x
+  else
+    n := x
+  end
+  i := 0
+  repeat
+    buf[i] := chr(n mod 10 + 30H)
+    inc(i)
+    n := n div 10
+  until n = 0
+  if neg then
+    buf[i] := "-"
+    inc(i)
+  end
+  while w > i do
+    WriteChar(" ")
+    dec(w)
+  end
+  while i > 0 do
+    dec(i)
+    WriteChar(buf[i])
+  end
+end WriteInt
+
+procedure WriteHex*(x, w: int32)
+  var buf: array 8 of char
+    i, d: int32
+    u: uint32
+begin
+  u := usig(x)
+  i := 0
+  repeat
+    d := cast(int32, band(u, 0FH))
+    if d < 10 then
+      buf[i] := chr(d + 30H)
+    else
+      buf[i] := chr(d + 55)
+    end
+    u := shr(u, 4)
+    inc(i)
+  until u = 0
+  while w > i do
+    WriteChar(" ")
+    dec(w)
+  end
+  while i > 0 do
+    dec(i)
+    WriteChar(buf[i])
+  end
+end WriteHex
+
+procedure GetLog*(val_: pointer to array of char; val_len: int32)
+  // the oldest part of the log, up to val_len - 1 characters
+  var i, p: int32
+begin
+  i := 0
+  p := logTail
+  while (p # logHead) & (i < val_len - 1) do
+    val_[i] := log[p]
+    inc(i)
+    p := (p + 1) mod LogLen
+  end
+  val_[i] := 0X
+  logTail := p
+end GetLog
+
+procedure SetLogMark*()
+begin
+  logMark := logHead
+end SetLogMark
+
+procedure GetMarkedLog*(val_: pointer to array of char; val_len: int32)
+  var i, p: int32
+begin
+  i := 0
+  p := logMark
+  while (p # logHead) & (i < val_len - 1) do
+    val_[i] := log[p]
+    inc(i)
+    p := (p + 1) mod LogLen
+  end
+  val_[i] := 0X
+end GetMarkedLog
+
+
+procedure SetConfig*(const name, val_: pointer to array of char)
+begin
+  if nofCfg < NofConfig then
+    copy(@cfgName[nofCfg], name, 32)
+    copy(@cfgVal[nofCfg], val_, 64)
+    inc(nofCfg)
+  end
+end SetConfig
+
+procedure GetConfig*(const name: pointer to array of char; val_: pointer to array of char; val_len: int32)
+  var i, j: int32
+begin
+  i := 0
+  while (i < nofCfg) & (cfgName[i] # name^) do
+    inc(i)
+  end
+  if i < nofCfg then
+    j := 0
+    while (cfgVal[i][j] # 0X) & (j < val_len - 1) do
+      val_[j] := cfgVal[i][j]
+      inc(j)
+    end
+    val_[j] := 0X
+  else
+    val_[0] := 0X
+  end
+end GetConfig
+
+
+procedure GetMod*(pc: int32): Module
+  // the module which contains the code address pc
+  var m: Module
+begin
+  m := modules
+  while (m # nil) & ~((m.code # nil) & (val(int32, ord(@m.code[0])) <= pc)) do
+    m := m.next
+  end
+  if m = nil then
+    m := cast(Module, @unknownMod)
+  end
+  return m
+end GetMod
+
+
+procedure InstallTrap*(p: TrapHandler)
+begin
+  trapHandler := p
+end InstallTrap
+
+procedure InstallLoop*(p: Proc)
+begin
+  loopProc := p
+end InstallLoop
+
+procedure InstallTermHandler*(h: Proc)
+begin
+  if nofTerm < 32 then
+    termHandler[nofTerm] := h
+    inc(nofTerm)
+  end
+end InstallTermHandler
+
+procedure Trap*(err: int32; fp: AnyPtr; pc, pf: int32)
+begin
+  if trapHandler # nil then
+    trapHandler(err, fp, pc, pf)
+  else
+    WriteString("TRAP ")
+    WriteInt(err, 1)
+    WriteLn()
+  end
+end Trap
+
+procedure Idle*(code: int32)
+begin
+  // NOP
+end Idle
+
+procedure Shutdown*(code: int32)
+  var i: int32
+begin
+  shutdown := code
+  i := 0
+  while i < nofTerm do
+    if termHandler[i] # nil then
+      termHandler[i]()
+    end
+    inc(i)
+  end
+  FinalizeAll()
+  WriteString("System halted")
+  WriteLn()
+  MIC.Halt(0)
+end Shutdown
+
+
+procedure GetTimer*(): int32
+  // milliseconds since start, from the free running microsecond counter of the board
+  var u: uint32
+begin
+  u := usig(GetWord(sysTimerLo))
+  return cast(int32, u div 1000)
+end GetTimer
+
+procedure SetTimer*(t: pointer to MilliTimer; ms: int32)
+begin
+  t.target := GetTimer() + ms
+end SetTimer
+
+procedure Expired*(t: pointer to MilliTimer): boolean
+begin
+  return GetTimer() - t.target >= 0
+end Expired
+
+procedure PollTimer*()
+begin
+  ticks := GetTimer()
+end PollTimer
+
+procedure GetClock*(t, d: pointer to int32)
+begin
+  t^ := clockTime
+  d^ := clockDate
+end GetClock
+
+procedure SetClock*(t, d: int32)
+begin
+  clockTime := t
+  clockDate := d
+end SetClock
+
+
+procedure mboxCall(buf: int32): boolean
+  // the property tag message at buf, whose address is passed as a bus address
+  var d: int32
+begin
+  FlushDCache(buf, 256)
+  Dmb()
+  while band(GetWord(mboxStatus), mboxFull) # 0 do end
+  PutWord(mboxWrite, bor(bor(buf, sigc(0C0000000H)), mboxChanProp))
+  Dmb()
+  repeat
+    while band(GetWord(mboxStatus), mboxEmpty) # 0 do end
+    d := GetWord(mboxRead)
+  until band(d, 0FH) = mboxChanProp
+  Dmb()
+  FlushDCache(buf, 256)
+  return GetWord(buf + 4) = sigc(080000000H)
+end mboxCall
+
+procedure ArmMemory(): int32
+  // the end of the memory the VideoCore leaves to the processor
+  var buf, i: int32
+begin
+  buf := align(val(int32, ord(cast(AnyPtr, @mboxBuf[0]))), 64)
+  i := 0
+  PutWord(buf + i, 32); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 010005H); inc(i, 4) // get the memory of the processor
+  PutWord(buf + i, 8); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  if ~mboxCall(buf) then
+    return RamLim
+  end
+  return GetWord(buf + 20) + GetWord(buf + 24)
+end ArmMemory
+
+procedure InitFB(): boolean
+  // the frame buffer of the board, requested from the VideoCore
+  var buf, i: int32
+begin
+  buf := align(val(int32, ord(cast(AnyPtr, @mboxBuf[0]))), 64)
+  i := 0
+  PutWord(buf + i, 160); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 048003H); inc(i, 4) // set the physical dimensions
+  PutWord(buf + i, 8); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, FBWidthReq); inc(i, 4)
+  PutWord(buf + i, FBHeightReq); inc(i, 4)
+  PutWord(buf + i, 048004H); inc(i, 4) // set the virtual dimensions
+  PutWord(buf + i, 8); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, FBWidthReq); inc(i, 4)
+  PutWord(buf + i, FBHeightReq); inc(i, 4)
+  PutWord(buf + i, 048005H); inc(i, 4) // set the depth
+  PutWord(buf + i, 4); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, FBDepthReq); inc(i, 4)
+  PutWord(buf + i, 048006H); inc(i, 4) // set the pixel order to BGR
+  PutWord(buf + i, 4); inc(i, 4) 
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 048007H); inc(i, 4) // set the alpha mode to ignored
+  PutWord(buf + i, 4); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 2); inc(i, 4)
+  PutWord(buf + i, 040001H); inc(i, 4) // allocate the frame buffer
+  PutWord(buf + i, 8); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 16); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 040008H); inc(i, 4) // get the bytes per line
+  PutWord(buf + i, 4); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4)
+  PutWord(buf + i, 0); inc(i, 4) // the end tag
+  if ~mboxCall(buf) then
+    return false
+  end
+  fbWidth := GetWord(buf + 20)
+  fbHeight := GetWord(buf + 24)
+  fbDepth := GetWord(buf + 60)
+  fbAdr := band(GetWord(buf + 108), 03FFFFFFFH) // the bus address of the VideoCore
+  fbSize := GetWord(buf + 112)
+  fbStride := GetWord(buf + 128)
+  return (fbAdr # 0) & (fbSize > 0) & (fbWidth > 0) & (fbHeight > 0)
+end InitFB
+
+
+procedure FBPresent*(): boolean
+begin
+  return fbAdr # 0
+end FBPresent
+
+procedure FBAdr*(): int32
+begin
+  return fbAdr
+end FBAdr
+
+procedure FBWidth*(): int32
+begin
+  return fbWidth
+end FBWidth
+
+procedure FBHeight*(): int32
+begin
+  return fbHeight
+end FBHeight
+
+procedure FBFormat*(): int32
+  // bytes per pixel, one of the Displays formats
+begin
+  return fbDepth div 8
+end FBFormat
+
+procedure FBStride*(): int32
+  // bytes per line
+begin
+  return fbStride
+end FBStride
+
+procedure SetPalette*(index, col: int32)
+  // the frame buffer of this board has no palette
+begin
+end SetPalette
+
+
+procedure InitUart()
+  // the console of the board: the mini UART serves there, and the PL011 under QEMU
+  var midr, part, v: uint32
+begin
+  getreg(32, midr)
+  part := band(shr(midr, 4), 0FFFH)
+  if part = usig(CortexA53) then
+    v := usig(GetWord(auxEnables))
+    PutWord(auxEnables, cast(int32, bor(v, 1u)))
+    v := usig(GetWord(gpioFuncSel1)) // GPIO 14 and 15 to ALT5, the mini UART
+    v := band(v, bnot(03F000Hu))
+    PutWord(gpioFuncSel1, cast(int32, bor(v, 012000u)))
+    MIC.SetUart(usig(miniData), usig(miniFlag), true)
+  else
+    v := usig(GetWord(gpioFuncSel1)) // GPIO 14 and 15 to ALT0, the PL011
+    v := band(v, bnot(03F000Hu))
+    PutWord(gpioFuncSel1, cast(int32, bor(v, 024000u)))
+    v := usig(GetWord(pl011Ctrl)) // enable the UART and its transmitter and receiver
+    PutWord(pl011Ctrl, cast(int32, bor(v, 0301u)))
+    MIC.SetUart(usig(pl011Data), usig(pl011Flag), false)
+  end
+end InitUart
+
+procedure InitVFP()
+  var v: uint32
+begin
+  getreg(36, v) // CPACR
+  putreg(36, bor(v, 0F00000Hu)) // cp10 and cp11, full access
+  Isb()
+  putreg(19, 040000000Hu4) // FPEXC, enable the VFP
+  putreg(18, 0u4) // FPSCR, round to nearest, no exception enabled
+  copro := true
+end InitVFP
+
+procedure InitMMU()
+  // a flat section mapping of the whole address space, as in the Native Kernel
+  // the mapping tolerates unaligned accesses, and it makes the caches usable for good performance
+  var i, entry: int32
+      sctlr: uint32
+begin
+  l1Base := align(val(int32, ord(cast(AnyPtr, @l1Buf[0]))), 16384)
+  for i := 0 to L1Entries - 1 do
+    if i < RamLim div 0100000H then
+      entry := i * 0100000H + L1Section + SectAP + SectNormal + SectShared
+    elsif i < 0400H then // the memory of the VideoCore, i.e. the frame buffer
+      entry := i * 0100000H + L1Section + SectAP + SectNormalNC + SectShared
+    elsif i < 0410H then // the peripherals and the local registers of the cores
+      entry := i * 0100000H + L1Section + SectAP + SectDevice + SectShared
+    else
+      entry := 0
+    end
+    PutWord(l1Base + i * 4, entry)
+  end
+  getreg(34, sctlr)
+  putreg(34, band(sctlr, bnot(01007Hu))) // no MMU, no caches, no alignment check
+  Isb()
+  putreg(64, 0u4) // invalidate the TLB
+  putreg(66, 0u4) // invalidate the instruction cache
+  Dsb()
+  Isb()
+  putreg(39, 0u4) // TTBCR, TTBR0 covers the whole address space
+  putreg(37, usig(l1Base)) // TTBR0
+  putreg(40, 3u4) // DACR, domain 0 is a manager, i.e. no permission check
+  Dsb()
+  Isb()
+  getreg(34, sctlr)
+  // bit 0 the MMU, bit 1 the alignment check, bit 2 the data cache, bit 12 the
+  // instruction cache, bit 28 the TEX remapping
+  putreg(34, band(bor(sctlr, 01005Hu), bnot(010000002Hu)))
+  Dsb()
+  Isb()
+end InitMMU
+
+procedure noop()
+begin
+end noop
+
+procedure Init*()
+  var dataOrg, heapOrg, stackOrg: AnyPtr
+    imageEnd, irqStackTop, stackTop: int32
+begin
+  InitUart()
+  InitMMU()
+  InitVFP()
+  // the IRQ stack, the system stack and the heap follow the image
+  // boot.s leaves their end at ImageEndAdr
+  imageEnd := Int32Ptr{ImageEndAdr}^
+  irqStackTop := imageEnd + IrqStackSize
+  stackTop := irqStackTop + StackSize
+  putreg(20, cast(uint32, irqStackTop)) 
+  clockTime := 0
+  clockDate := 0
+  shutdown := 0
+  break := false
+  nofTerm := 0
+  nofCfg := 0
+  logHead := 0
+  logTail := 0
+  logMark := 0
+  EnableGC := noop
+  DisableGC := noop
+  timerProc := noop
+  MemLim := ArmMemory()
+  if MemLim > RamLim then
+    MemLim := RamLim // the heap stays in the cacheable part of the address space
+  end
+  if InitFB() & (fbAdr # 0) & (fbAdr < MemLim) then
+    MemLim := fbAdr // the heap must stay below the frame buffer
+  end
+  // the image is loaded at ImageBase and is followed by the stacks and the heap; the
+  // collector scans the image as one static area, which a conservative collector may
+  dataOrg := ptroff(AnyPtr{0}, ImageBase)
+  heapOrg := ptroff(AnyPtr{0}, stackTop)
+  stackOrg := ptroff(AnyPtr{0}, stackTop)
+  StackOrg := stackTop
+  Heaps.Init(heapOrg, MemLim, dataOrg, stackOrg, StackSize)
+  copy(@version, "System 3 / Micron ARMv7", 32)
+  copy(@unknownName, "unknown", 32)
+  unknownMod.name := unknownName
+  unknownMod.code := cast(CharArrPtr, @unknownCode[0])
+  unknownMod.data := cast(CharArrPtr, @unknownCode[0])
+  modules := nil
+
+  // the configuration strings of this board, in place of the boot string of Native Oberon
+  SetConfig("DDriver", "DisplayLinear")
+  SetConfig("Display", "DisplayLinear")
+  SetConfig("Color", "1")
+  SetConfig("MB", "4")
+  SetConfig("ModExt", ".Obj")
+  SetConfig("BootSystem", "Static")
+  SetConfig("FontConv", "")
+  SetConfig("DiskGC", "")
+  SetConfig("TraceModules", "0")
+  SetConfig("Init", "")
+  // selects the asynchronous interrupt path of the DWC2 driver
+  // untested on a real board, where the value has to be "0"
+  SetConfig("Qemu", "1")
+  // the AosFS volume of the SD card, as in the boot string of Native Oberon
+  SetConfig("BootVol", "SYS AosFS SD0#0")
+  SetConfig("AosFS", "OFSDiskVolumes.New OFSAosFiles.NewFS")
+end Init
+
+type CMD_ = procedure()
+
+procedure cmd_*(i: int32; name: ^array 32 of char): CMD_
+begin
+  if i = 0 then if name # nil then name^ := "GC" end return GC end
+  if i = 1 then if name # nil then name^ := "FinalizeAll" end return FinalizeAll end
+  if i = 2 then if name # nil then name^ := "WriteLn" end return WriteLn end
+  if i = 3 then if name # nil then name^ := "SetLogMark" end return SetLogMark end
+  if i = 4 then if name # nil then name^ := "PollTimer" end return PollTimer end
+  if i = 5 then if name # nil then name^ := "Init" end return Init end
+  return nil
+end cmd_
+
+begin
+  // the body of the Kernel runs before the body of any module which imports it
+  Init()
+end Kernel.

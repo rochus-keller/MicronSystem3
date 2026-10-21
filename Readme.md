@@ -1,6 +1,6 @@
 A variant of the [Oberon System 3](https://github.com/rochus-keller/oberonsystem3native/) is being developed here,
 migrated to the [Micron programming language](https://github.com/rochus-keller/micron/),
-and running natively on RISC-V (and later also x86 and ARMv7).
+and running natively on RISC-V and ARMv7 (and later also x86).
 
 It is a consequence of the successful migration of the [Project Oberon System to Micron](https://github.com/rochus-keller/OberonSystem/tree/micron-rv32)
 and uses the same virtual machine (extended by a color frame buffer).
@@ -54,5 +54,23 @@ Maybe it's time to start with the ARMv7 migration to QEMU where we have a JIT pr
 Here is the screen output:
 
 ![Micron System 3 Screenshot](http://software.rochus-keller.ch/micronsystem3_gadgets.png)
+
+### Status on Oct. 21, 2026
+
+The ARMv7 inner core is migrated and works on QEMU -raspi2b. The drive is found and mounted. The console shows:
+
+```
+./build/image.elf at 0004359C, image end 00066000
+EMMCDisks: SDHCI version 2
+EMMCDisks: SDSC card detected
+EMMCDisks: card initialized OK
+EMMCDisks: no AOS partition found, using whole disk
+EMMCDisks: SD0 registered
+OFSDiskVolumes: SD0#0
+Micron Oberon System 3, terminate with Ctrl-A then X
+```
+Common modules were transpiled from [Oberon System 3](https://github.com/rochus-keller/oberonsystem3native/)
+with [o2m](https://github.com/rochus-keller/activeoberon/) and manually adapted.
+
 
 

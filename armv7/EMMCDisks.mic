@@ -1,0 +1,1024 @@
+(**
+* BCM2835/2836 EMMC (SDHCI) SD card driver for Raspberry Pi 2/3.
+* Implements the Disks.Device interface for block read/write.
+* Migrated from the Oberon 90 version to Micron.
+*
+* Based on jncronin/rpi-boot emmc.c (MIT license) and the
+* BCM2835 ARM Peripherals Guide.
+*
+* Uses polling (no DMA, no interrupts) for simplicity.
+* QEMU raspi2b emulates the BCM2835 SDHCI controller.
+*
+* Register base: 0x3F300000 (RPi 2/3 peripheral space)
+*
+* (c) 2026 Rochus Keller <mailto:me@rochus-keller.ch>
+*
+* GNU General Public License Usage
+* This file may be used under the terms of the GNU General Public
+* License (GPL) versions 2.0 or 3.0 as published by the Free Software
+* Foundation and appearing in the file LICENSE.GPL included in
+* the packaging of this file. Please review the following information
+* to ensure GNU General Public Licensing requirements will be met:
+* http://www.fsf.org/licensing/licenses/info/GPLv2.html and
+* http://www.gnu.org/copyleft/gpl.html.
+*)
+
+module EMMCDisks [level=5]
+
+import Kernel, Disks, MIC, Modules
+
+
+const
+  Header = "EMMCDisks: "
+  BS = 512 // SD block size in bytes
+
+  // EMMC register offsets from base
+  oARG2 = 0
+  oBLKSIZECNT = 4
+  oARG1 = 8
+  oCMDTM = 12
+  oRESP0 = 16
+  oRESP1 = 20
+  oRESP2 = 24
+  oRESP3 = 28
+  oDATA = 32
+  oSTATUS = 36
+  oCONTROL0 = 40
+  oCONTROL1 = 44
+  oINTERRUPT = 48
+  oIRPTMASK = 52
+  oIRPTEN = 56
+  oCONTROL2 = 60
+  oSLOTISRVER = 252
+
+  // Command register bit fields
+  // SD_CMD_INDEX(a) = a << 24
+  CMDISDATA = 2097152 // 1 << 21
+  CMDIXCHKEN = 1048576 // 1 << 20
+  CMDCRCCHKEN = 524288 // 1 << 19
+  CMDRSPNSNONE = 0
+  CMDRSPNS136 = 65536 // 1 << 16
+  CMDRSPNS48 = 131072 // 2 << 16
+  CMDRSPNS48B = 196608 // 3 << 16
+  CMDRSPNSMASK = 196608 // 3 << 16
+  CMDMULTIBLOCK = 32 // 1 << 5
+  CMDDATDIRCH = 16 // 1 << 4, card-to-host = read
+  CMDBLKCNTEN = 2 // 1 << 1
+  CMDTYPEABORT = 12582912 // 3 << 22
+
+  // Interrupt flags
+  INTCMDDONE = 1 // 1 << 0
+  INTDATADONE = 2 // 1 << 1
+  INTWRITERDY = 16 // 1 << 4
+  INTREADRDY = 32 // 1 << 5
+  INTERR = 32768 // 1 << 15
+
+  (* Pre-built command register values for common SD commands
+  CMD0  = GO_IDLE_STATE: no response
+  CMD2  = ALL_SEND_CID: R2 response (136-bit)
+  CMD3  = SEND_RELATIVE_ADDR: R6 response
+  CMD7  = SELECT_CARD: R1b response
+  CMD8  = SEND_IF_COND: R7 response
+  CMD12 = STOP_TRANSMISSION: R1b + abort
+  CMD13 = SEND_STATUS: R1 response
+  CMD16 = SET_BLOCKLEN: R1 response
+  CMD17 = READ_SINGLE_BLOCK: R1 + data read
+  CMD18 = READ_MULTIPLE_BLOCK: R1 + data read + multi + blkcnt
+  CMD24 = WRITE_BLOCK: R1 + data write
+  CMD25 = WRITE_MULTIPLE_BLOCK: R1 + data write + multi + blkcnt
+  CMD55 = APP_CMD: R1 response
+  ACMD41 = SD_SEND_OP_COND: R3 response (no CRC check)
+  ACMD6  = SET_BUS_WIDTH: R1 response *)
+
+  MaxRetries = 3
+  CmdTimeout = 500000 // busy-wait iterations for command complete
+  DataTimeout = 5000000 // busy-wait iterations for data transfer
+
+type
+  AnyPtr = pointer to byte // helper type for Oberon addresses and SYSTEM.PTR
+  Device = pointer to DeviceDesc
+
+  DeviceDesc = object (Disks.DeviceDesc)
+    cardRCA: int32 // relative card address, upper 16 bits
+    sdhc: boolean // card supports SDHC (block addressing)
+    cardSize: int32 // device size in 512-byte blocks
+    lastR0: int32 // last response R0
+    lastR1, lastR2, lastR3, lastError: int32 // last error interrupt bits
+    lastSuccess: boolean
+  end
+
+var
+  emmcBase: int32 // EMMC register base address
+  dev0: Device // the single SD device
+  partOffset: int32 // block offset to AOS partition (0 = whole disk)
+
+// Read a 32-bit word from an absolute memory address.
+procedure GetWord(adr: int32): int32 inline
+begin
+  return Kernel.GetWord(adr)
+end GetWord
+
+// Write a 32-bit word to an absolute memory address.
+procedure PutWord(adr, val_: int32) inline
+begin
+  Kernel.PutWord(adr, val_)
+end PutWord
+
+procedure ReadReg(offset: int32): int32
+begin
+  return GetWord(emmcBase + offset)
+end ReadReg
+
+procedure WriteReg(offset, val_: int32)
+begin
+  PutWord(emmcBase + offset, val_)
+end WriteReg
+
+// Simple busy-wait delay.  count ~ microseconds on QEMU (approximate).
+procedure Delay(count: int32)
+  var
+    i: int32
+begin
+  i := 0
+  while i < count do
+    inc(i)
+  end
+end Delay
+
+(** Build command register value for a given SD command index.
+cmdIdx: 0..63
+Returns: cmdIdx << 24 *)
+procedure CmdIndex(cmdIdx: int32): int32
+begin
+  return cmdIdx * 16777216 // << 24
+end CmdIndex
+
+// Build a complete command register word for standard SD commands.
+procedure BuildCmdReg(cmdIdx: int32): int32
+  var
+    reg: int32
+begin
+  reg := CmdIndex(cmdIdx)
+  // Set response type and flags based on command
+  if cmdIdx = 0 then
+  // CMD0: no response
+  elsif cmdIdx = 2 then
+    // CMD2: R2, 136-bit with CRC
+    reg := reg + CMDRSPNS136 + CMDCRCCHKEN
+  elsif cmdIdx = 3 then
+    // CMD3: R6, 48-bit with CRC
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  elsif cmdIdx = 9 then
+    // CMD9: R2, 136-bit with CRC, the CSD of the card
+    reg := reg + CMDRSPNS136 + CMDCRCCHKEN
+  elsif cmdIdx = 7 then
+    // CMD7: R1b, 48-bit busy with CRC
+    reg := reg + CMDRSPNS48B + CMDCRCCHKEN
+  elsif cmdIdx = 8 then
+    // CMD8: R7, 48-bit with CRC
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  elsif cmdIdx = 12 then
+    // CMD12: R1b + abort
+    reg := reg + CMDRSPNS48B + CMDCRCCHKEN + CMDTYPEABORT
+  elsif cmdIdx = 13 then
+    // CMD13: R1, 48-bit with CRC
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  elsif cmdIdx = 16 then
+    // CMD16: R1
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  elsif cmdIdx = 17 then
+    // CMD17: R1 + single block read
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN + CMDISDATA + CMDDATDIRCH
+  elsif cmdIdx = 18 then
+    // CMD18: R1 + multi block read
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN + CMDISDATA + CMDDATDIRCH + CMDMULTIBLOCK + CMDBLKCNTEN
+
+  elsif cmdIdx = 24 then
+    // CMD24: R1 + single block write
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN + CMDISDATA
+  elsif cmdIdx = 25 then
+    // CMD25: R1 + multi block write
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN + CMDISDATA + CMDMULTIBLOCK + CMDBLKCNTEN
+
+  elsif cmdIdx = 41 then
+    // ACMD41: R3, 48-bit, no CRC check
+    reg := reg + CMDRSPNS48
+  elsif cmdIdx = 55 then
+    // CMD55: R1, 48-bit with CRC
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  elsif cmdIdx = 6 then
+    // ACMD6: R1, 48-bit with CRC
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  else
+    // Default: R1
+    reg := reg + CMDRSPNS48 + CMDCRCCHKEN
+  end
+
+  return reg
+end BuildCmdReg
+
+(* Issue a raw command to the EMMC controller (polling).
+cmdReg: pre-built CMDTM register value
+arg: command argument
+Sets dev.lastSuccess, dev.lastR0..R3, dev.lastError *)
+procedure IssueCommandInt(d: Device; cmdReg, arg: int32)
+  var
+    irpts, rspType, timeout: int32
+    isData, isWrite: boolean
+begin
+  d.lastSuccess := false
+  d.lastError := 0
+
+  // Wait for Command Inhibit (CMD) to clear
+  timeout := CmdTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oSTATUS))) * {0} # {}) do
+    dec(timeout)
+  end
+
+  if timeout = 0 then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("CMD inhibit timeout")
+    Kernel.WriteLn()
+    return
+  end
+
+  // Check if busy response and wait for DAT inhibit
+  rspType := val(int32, ord(bset(usig(cmdReg)) * bset(usig(CMDRSPNSMASK))))
+  if rspType = CMDRSPNS48B then
+    // Wait for DAT line to be free, unless abort command
+    if bset(usig(cmdReg)) * bset(usig(CMDTYPEABORT)) = {} then
+      timeout := CmdTimeout
+      while (timeout > 0) & (bset(usig(ReadReg(oSTATUS))) * {1} # {}) do
+        dec(timeout)
+      end
+    end
+  end
+
+  // Set block size and count for data commands
+  isData := bset(usig(cmdReg)) * bset(usig(CMDISDATA)) # {}
+  if isData then
+  end
+  // block size = 512, count = 1 (set by caller for multi-block)
+
+  // Write argument
+  WriteReg(oARG1, arg)
+
+  // Write command register - this starts the command
+  WriteReg(oCMDTM, cmdReg)
+
+  Delay(2000)
+
+  // Wait for command complete or error
+  timeout := CmdTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oINTERRUPT))) * {0,15} = {}) do
+    dec(timeout)
+  end
+
+  irpts := ReadReg(oINTERRUPT)
+
+  // Clear command complete status
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901761))))))
+
+  // Check for errors
+  if bset(usig(irpts)) * {0} = {} then
+    // No command complete - timeout or error
+    d.lastError := val(int32, ord(bset(usig(irpts)) * bset(usig(val(int32, 4294901760)))))
+    return
+  end
+
+  if bset(usig(irpts)) * {15} # {} then
+    // Error flag set
+    d.lastError := val(int32, ord(bset(usig(irpts)) * bset(usig(val(int32, 4294901760)))))
+    return
+  end
+
+  Delay(2000)
+
+  // Read response
+  rspType := val(int32, ord(bset(usig(cmdReg)) * bset(usig(CMDRSPNSMASK))))
+  if (rspType = CMDRSPNS48) or (rspType = CMDRSPNS48B) then
+    d.lastR0 := ReadReg(oRESP0)
+  elsif rspType = CMDRSPNS136 then
+    d.lastR0 := ReadReg(oRESP0)
+    d.lastR1 := ReadReg(oRESP1)
+    d.lastR2 := ReadReg(oRESP2)
+    d.lastR3 := ReadReg(oRESP3)
+  end
+
+  (* For data commands, handle data transfer via PIO in the caller
+  For busy responses without data, wait for transfer complete *)
+  if (rspType = CMDRSPNS48B) & ~isData then
+    // Wait for transfer complete
+    if bset(usig(ReadReg(oSTATUS))) * {1} # {} then
+      timeout := DataTimeout
+      while (timeout > 0) & (bset(usig(ReadReg(oINTERRUPT))) * {1,15} = {}) do
+        dec(timeout)
+      end
+
+      irpts := ReadReg(oINTERRUPT)
+      WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901762))))))
+      if bset(usig(irpts)) * {1} = {} then
+        d.lastError := val(int32, ord(bset(usig(irpts)) * bset(usig(val(int32, 4294901760)))))
+        return
+      end
+
+    else
+      WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901762))))))
+    end
+  end
+
+  d.lastSuccess := true
+end IssueCommandInt
+
+// Issue a standard SD command (handles APP_CMD prefix for ACMD).
+procedure IssueCommand(d: Device; cmd, arg: int32)
+  var
+    rca: int32
+begin
+  if cmd >= 100 then
+    // Application command: send CMD55 first, then ACMD(cmd - 100)
+    rca := 0
+    if d.cardRCA # 0 then
+      rca := d.cardRCA
+    end
+    IssueCommandInt(d, BuildCmdReg(55), rca)
+    if d.lastSuccess then
+      IssueCommandInt(d, BuildCmdReg(cmd - 100), arg)
+    end
+
+  else
+    IssueCommandInt(d, BuildCmdReg(cmd), arg)
+  end
+end IssueCommand
+
+(* Get a clock divider for the target rate.
+Returns the divider value to OR into CONTROL1. *)
+procedure GetClockDivider(baseClock, targetRate: int32): int32
+  var
+    divisor, freqSel, upperBits, bit, i: int32
+begin
+  if targetRate >= baseClock then
+    divisor := 0
+  else
+    divisor := obdiv(baseClock, targetRate)
+    if obmod(baseClock, targetRate) > 0 then
+    end
+    // Round up to next power of 2
+
+    // Find highest bit set
+    i := 31
+    while (i >= 0) & (bset(usig(divisor)) * bset(usig(sigc(shl(1, usig(i))))) = {}) do
+      dec(i)
+    end
+
+    if i < 0 then
+      i := 0
+    end
+    // Check if divisor is exact power of 2
+    if bset(usig(divisor)) * bset(usig(divisor - 1)) # {} then
+      inc(i) // not power of 2, round up
+    end
+
+    if i > 0 then
+      divisor := sigc(shl(1, usig(i - 1)))
+    else
+      divisor := 0
+    end
+
+    if divisor > 1023 then
+      divisor := 1023
+    end
+  end
+
+  freqSel := val(int32, ord(bset(usig(divisor)) * bset(usig(255i2))))
+  upperBits := val(int32, ord(bset(usig(asr(divisor, 8))) * bset(usig(3))))
+  return sigc(shl(freqSel, 8)) + sigc(shl(upperBits, 6))
+end GetClockDivider
+
+// Switch the SD clock rate.
+procedure SwitchClockRate(baseClock, targetRate: int32): boolean
+  var
+    divider, control1, timeout: int32
+begin
+  divider := GetClockDivider(baseClock, targetRate)
+
+  // Wait for CMD and DAT inhibit to clear
+  timeout := CmdTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oSTATUS))) * {0,1} # {}) do
+    dec(timeout)
+  end
+
+  // Disable SD clock
+  control1 := ReadReg(oCONTROL1)
+  control1 := val(int32, ord(bset(usig(control1)) - {2})) // clear bit 2
+  WriteReg(oCONTROL1, control1)
+  Delay(2000)
+
+  // Write new divider
+  control1 := val(int32, ord(bset(usig(control1)) - bset(usig(65504i4)))) // clear old divider
+  control1 := control1 + divider
+  WriteReg(oCONTROL1, control1)
+  Delay(2000)
+
+  // Re-enable SD clock
+  control1 := val(int32, ord(bset(usig(control1)) + {2}))
+  WriteReg(oCONTROL1, control1)
+  Delay(2000)
+
+  return true
+end SwitchClockRate
+
+// Reset the CMD line after an error.
+procedure ResetCmd(): boolean
+  var
+    control1, timeout: int32
+begin
+  control1 := ReadReg(oCONTROL1)
+  control1 := val(int32, ord(bset(usig(control1)) + {25})) // SD_RESET_CMD = 1 << 25
+  WriteReg(oCONTROL1, control1)
+  timeout := CmdTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oCONTROL1))) * {25} # {}) do
+    dec(timeout)
+  end
+
+  return bset(usig(ReadReg(oCONTROL1))) * {25} = {}
+end ResetCmd
+
+(* Initialize the EMMC controller and SD card.
+Returns TRUE on success. *)
+(* The capacity of the card in 512-byte blocks, from the CSD; see the SD
+physical layer specification, CSD version 1.0 resp. 2.0 *)
+procedure CardBlocks(d: Device): int32
+  var csize, mult, blen: int32
+    r1, r2: uint32
+begin
+  IssueCommandInt(d, BuildCmdReg(9), d.cardRCA)
+  if ~d.lastSuccess then
+    return 0
+  end
+  r1 := usig(d.lastR1)
+  r2 := usig(d.lastR2)
+  if d.sdhc then
+    csize := sigc(band(shr(r1, 8), 03FFFFFH))
+    return (csize + 1) * 1024
+  end
+  csize := sigc(bor(shl(band(r2, 3), 10), band(shr(r1, 22), 03FFH)))
+  mult := sigc(band(shr(r1, 7), 7))
+  blen := sigc(band(shr(r2, 8), 0FH))
+  return sigc(shl(usig(csize + 1), usig(mult + blen - 7)))
+end CardBlocks
+
+procedure InitCard(d: Device): boolean
+  var
+    control1, ver, sdVer, status, timeout, fid, baseClock: int32
+
+    v2Later, cardBusy: boolean
+    v2Flags, acmd41Arg, cmd3Resp, blkCnt: int32
+
+    ok: boolean
+begin
+  emmcBase := 1060110336 // BCM2835/2836 EMMC controller base
+
+  // Read controller version
+  ver := ReadReg(oSLOTISRVER)
+  sdVer := val(int32, ord(bset(usig(asr(ver, 16))) * bset(usig(255i2))))
+  Kernel.WriteString(Header)
+  Kernel.WriteString("SDHCI version ")
+  Kernel.WriteInt(sdVer, 1)
+  Kernel.WriteLn()
+
+  // Reset the controller
+  control1 := ReadReg(oCONTROL1)
+  control1 := val(int32, ord(bset(usig(control1)) + {24})) // reset all
+  control1 := val(int32, ord(bset(usig(control1)) - {2})) // disable clock
+  control1 := val(int32, ord(bset(usig(control1)) - {0})) // disable internal clock
+  WriteReg(oCONTROL1, control1)
+
+  // Wait for reset to complete
+  timeout := 1000000
+  while (timeout > 0) & (bset(usig(ReadReg(oCONTROL1))) * {24,25,26} # {}) do
+    dec(timeout)
+  end
+
+  if timeout = 0 then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("reset timeout")
+    Kernel.WriteLn()
+    return false
+  end
+
+  // Assume base clock is 100 MHz (typical for QEMU and RPi)
+  // baseClock := 100000000; works on rpi3b, fails on zero2
+  // Set to half of the Pi 3/Zero2 actual 400MHz core_freq
+  // This perfectly aligns the driver's math with the hardware's 2*N divider
+  baseClock := 200000000
+
+  // Set clock to 400 kHz identification frequency
+  control1 := ReadReg(oCONTROL1)
+  control1 := val(int32, ord(bset(usig(control1)) + {0})) // enable internal clock
+  fid := GetClockDivider(baseClock, 400000)
+  control1 := control1 + fid
+  control1 := control1 + sigc(shl(7, 16)) // data timeout = TMCLK * 2^10
+  WriteReg(oCONTROL1, control1)
+
+  // Wait for clock to stabilize
+  timeout := 1000000
+  while (timeout > 0) & (bset(usig(ReadReg(oCONTROL1))) * {1} = {}) do
+    dec(timeout)
+  end
+
+  if timeout = 0 then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("clock unstable")
+    Kernel.WriteLn()
+    return false
+  end
+
+  // Enable SD clock
+  Delay(2000)
+  control1 := ReadReg(oCONTROL1)
+  control1 := val(int32, ord(bset(usig(control1)) + {2}))
+  WriteReg(oCONTROL1, control1)
+  Delay(2000)
+
+  // Disable interrupt signaling to ARM, reset pending, enable status
+  WriteReg(oIRPTEN, 0)
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294967295))))))
+  // Enable all interrupts in IRPT_MASK except card interrupt (bit 8)
+  WriteReg(oIRPTMASK, val(int32, ord(bset(usig(val(int32, 4294967039))))))
+  Delay(2000)
+
+  // CMD0: GO_IDLE_STATE
+  IssueCommand(d, 0, 0)
+  if ~d.lastSuccess then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("CMD0 failed")
+    Kernel.WriteLn()
+    return false
+  end
+
+  // CMD8: SEND_IF_COND - voltage check
+  v2Later := false
+  IssueCommand(d, 8, 426)
+  if d.lastSuccess then
+    if val(int32, ord(bset(usig(d.lastR0)) * bset(usig(4095)))) = 426 then
+      v2Later := true
+    else
+      Kernel.WriteString(Header)
+      Kernel.WriteString("unusable card")
+      Kernel.WriteLn()
+      return false
+    end
+
+  else
+    // CMD8 timeout is normal for v1.x cards
+    ok := ResetCmd()
+    WriteReg(oINTERRUPT, val(int32, ord(bset(usig(65536))))) // clear CMD_TIMEOUT
+    v2Later := false
+  end
+
+  (* ACMD41: SD_SEND_OP_COND - wait for card ready
+  First, inquiry ACMD41 with voltage window = 0 *)
+  IssueCommand(d, 141, 0) // 141 = 100 + 41 = ACMD41
+  if ~d.lastSuccess then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("ACMD41 inquiry failed")
+    Kernel.WriteLn()
+    return false
+  end
+
+  // Now loop ACMD41 until card is ready
+  cardBusy := true
+  while cardBusy do
+    v2Flags := 0
+    if v2Later then
+      v2Flags := 1073741824 // SDHC support = bit 30
+    end
+
+    acmd41Arg := 16744448 + v2Flags // voltage window + flags
+    IssueCommand(d, 141, acmd41Arg)
+    if ~d.lastSuccess then
+      Kernel.WriteString(Header)
+      Kernel.WriteString("ACMD41 failed")
+      Kernel.WriteLn()
+      return false
+    end
+
+    if bset(usig(d.lastR0)) * {31} # {} then
+      // Card is ready
+      d.sdhc := bset(usig(d.lastR0)) * {30} # {}
+      cardBusy := false
+    else
+      Delay(500000)
+    end
+  end
+
+  if d.sdhc then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("SDHC card detected")
+    Kernel.WriteLn()
+  else
+    Kernel.WriteString(Header)
+    Kernel.WriteString("SDSC card detected")
+    Kernel.WriteLn()
+  end
+
+  // CMD2: ALL_SEND_CID
+  IssueCommand(d, 2, 0)
+  if ~d.lastSuccess then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("CMD2 failed")
+    Kernel.WriteLn()
+    return false
+  end
+
+  // CMD3: SEND_RELATIVE_ADDR
+  IssueCommand(d, 3, 0)
+  if ~d.lastSuccess then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("CMD3 failed")
+    Kernel.WriteLn()
+    return false
+  end
+
+  cmd3Resp := d.lastR0
+  d.cardRCA := val(int32, ord(bset(usig(asr(cmd3Resp, 16))) * bset(usig(65535i4))))
+  d.cardRCA := sigc(shl(d.cardRCA, 16)) // store RCA in upper 16 bits for CMD7/CMD13
+
+  d.cardSize := CardBlocks(d) // the CSD is available in the standby state
+
+  // Switch clock to 25 MHz normal mode; do this here so it also works with older SD cards
+  ok := SwitchClockRate(baseClock, 25000000)
+  Delay(5000)
+
+  // CMD7: SELECT_CARD
+  IssueCommand(d, 7, d.cardRCA)
+  if ~d.lastSuccess then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("CMD7 failed")
+    Kernel.WriteLn()
+    return false
+  end
+
+  status := val(int32, ord(bset(usig(asr(d.lastR0, 9))) * bset(usig(15))))
+  if (status # 3) & (status # 4) then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("bad card state ")
+    Kernel.WriteInt(status, 1)
+    Kernel.WriteLn()
+    return false
+  end
+
+  // Set block size to 512
+  if ~d.sdhc then
+    IssueCommand(d, 16, 512)
+    if ~d.lastSuccess then
+      Kernel.WriteString(Header)
+      Kernel.WriteString("SET_BLOCKLEN failed")
+      Kernel.WriteLn()
+      return false
+    end
+  end
+
+  // Set controller block size register
+  blkCnt := ReadReg(oBLKSIZECNT)
+  blkCnt := val(int32, ord(bset(usig(blkCnt)) - bset(usig(4095))))
+  blkCnt := blkCnt + 512 // 512 bytes
+  WriteReg(oBLKSIZECNT, blkCnt)
+
+  // Reset interrupt register
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294967295))))))
+
+  Kernel.WriteString(Header)
+  Kernel.WriteString("card initialized OK")
+  Kernel.WriteLn()
+  return true
+end InitCard
+
+procedure EnsureDataMode(d: Device): boolean
+  var
+    status, curState, timeout: int32
+begin
+  if d.cardRCA = 0 then
+    return false
+  end
+
+  // Send CMD13 to get status
+  IssueCommand(d, 13, d.cardRCA)
+  if ~d.lastSuccess then
+    return false
+  end
+
+  curState := val(int32, ord(bset(usig(asr(d.lastR0, 9))) * bset(usig(15))))
+
+  if curState = 3 then
+    // Stand-by: select card
+    IssueCommand(d, 7, d.cardRCA)
+    if ~d.lastSuccess then
+      return false
+    end
+  elsif curState = 5 then
+    // Data transfer in progress: stop
+    IssueCommand(d, 12, 0)
+    if ~d.lastSuccess then
+      return false
+    end
+  elsif curState # 4 then
+    // Not in transfer state
+    return false
+  end
+
+  return true
+end EnsureDataMode
+
+(* Read a single block from the SD card.
+blockNo: block number (512-byte blocks)
+VAR buf: destination buffer
+ofs: byte offset in buf to write to
+Returns 0 on success, nonzero on error. *)
+procedure ReadBlock(d: Device; blockNo: int32; buf: pointer to array of char; ofs: int32): int32
+  var
+    cmdReg, arg, irpts, timeout, i, word, byteVal: int32
+begin
+  // For SDSC, convert block address to byte address
+  if d.sdhc then
+    arg := blockNo
+  else
+    arg := blockNo * BS
+  end
+
+  // Set block size and count
+  WriteReg(oBLKSIZECNT, 512i4 + sigc(shl(1i1, 16))) // 512 bytes, 1 block
+
+  // Issue CMD17 (READ_SINGLE_BLOCK)
+  IssueCommandInt(d, BuildCmdReg(17), arg)
+  if ~d.lastSuccess then
+    return 1
+  end
+
+  // Wait for buffer read ready
+  timeout := DataTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oINTERRUPT))) * {5,15} = {}) do
+    dec(timeout)
+  end
+
+  irpts := ReadReg(oINTERRUPT)
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901760))))) + INTREADRDY)
+
+  if bset(usig(irpts)) * {5} = {} then
+    // Read ready not set
+    return 2
+  end
+
+  if bset(usig(irpts)) * {15} # {} then
+    return 3
+  end
+
+  // Read 512 bytes (128 words) from DATA register
+  i := 0
+  while i < BS do
+    word := ReadReg(oDATA)
+    buf[ofs + i] := chr(val(int32, ord(bset(usig(word)) * bset(usig(255i2)))))
+    buf[ofs + i + 1] := chr(val(int32, ord(bset(usig(asr(word, 8))) * bset(usig(255i2)))))
+    buf[ofs + i + 2] := chr(val(int32, ord(bset(usig(asr(word, 16))) * bset(usig(255i2)))))
+    buf[ofs + i + 3] := chr(val(int32, ord(bset(usig(asr(word, 24))) * bset(usig(255i2)))))
+    inc(i, 4)
+  end
+
+  // Wait for transfer complete
+  timeout := DataTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oINTERRUPT))) * {1,15} = {}) do
+    dec(timeout)
+  end
+
+  irpts := ReadReg(oINTERRUPT)
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901762))))))
+
+  if bset(usig(irpts)) * {1} = {} then
+    return 4
+  end
+
+  return 0
+end ReadBlock
+
+// Write a single block to the SD card.
+procedure WriteBlock(d: Device; blockNo: int32; buf: pointer to array of char; ofs: int32): int32
+  var
+    cmdReg, arg, irpts, timeout, i, word, b0, b1, b2, b3: int32
+begin
+  if d.sdhc then
+    arg := blockNo
+  else
+    arg := blockNo * BS
+  end
+
+  WriteReg(oBLKSIZECNT, 512i4 + sigc(shl(1i1, 16)))
+
+  // Issue CMD24 (WRITE_BLOCK)
+  IssueCommandInt(d, BuildCmdReg(24), arg)
+  if ~d.lastSuccess then
+    return 1
+  end
+
+  // Wait for buffer write ready
+  timeout := DataTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oINTERRUPT))) * {4,15} = {}) do
+    dec(timeout)
+  end
+
+  irpts := ReadReg(oINTERRUPT)
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901760))))) + INTWRITERDY)
+
+  if bset(usig(irpts)) * {4} = {} then
+    return 2
+  end
+  if bset(usig(irpts)) * {15} # {} then
+    return 3
+  end
+
+  // Write 512 bytes (128 words) to DATA register
+  i := 0
+  while i < BS do
+    b0 := val(int32, ord(buf[ofs + i]))
+    b1 := val(int32, ord(buf[ofs + i + 1]))
+    b2 := val(int32, ord(buf[ofs + i + 2]))
+    b3 := val(int32, ord(buf[ofs + i + 3]))
+    word := b0 + sigc(shl(b1, 8)) + sigc(shl(b2, 16)) + sigc(shl(b3, 24))
+    WriteReg(oDATA, word)
+    inc(i, 4)
+  end
+
+  // Wait for transfer complete
+  timeout := DataTimeout
+  while (timeout > 0) & (bset(usig(ReadReg(oINTERRUPT))) * {1,15} = {}) do
+    dec(timeout)
+  end
+
+  irpts := ReadReg(oINTERRUPT)
+  WriteReg(oINTERRUPT, val(int32, ord(bset(usig(val(int32, 4294901762))))))
+
+  if bset(usig(irpts)) * {1} = {} then
+    return 4
+  end
+
+  return 0
+end WriteBlock
+
+(* Transfer blocks to/from the SD card.
+op: Disks.Read or Disks.Write
+block: starting block number (512-byte blocks)
+num: number of blocks
+data: buffer
+ofs: byte offset in data
+res: result code (0 = ok) *)
+procedure Transfer(dev: Disks.Device; op, block, num: int32; data: pointer to array of char; data_len: int32; ofs: int32; res: pointer to int32)
+  var
+    d: Device
+    i, r, physBlock: int32
+begin
+  d := dev(Device)
+  if ~EnsureDataMode(d) then
+    res^ := 1
+    return
+  end
+
+  res^ := Disks.Ok
+  i := 0
+  while (i < num) & (res^ = Disks.Ok) do
+    physBlock := partOffset + block + i
+    if op = Disks.Read then
+      r := ReadBlock(d, physBlock, data, ofs + i * BS)
+    elsif op = Disks.Write then
+      r := WriteBlock(d, physBlock, data, ofs + i * BS)
+    else
+      r := -1
+    end
+
+    if r # 0 then
+      res^ := r
+    end
+
+    inc(i)
+  end
+end Transfer
+
+// Return device size in 512-byte blocks.
+procedure GetSize(dev: Disks.Device; size_, res: pointer to int32)
+  var
+    d: Device
+begin
+  d := dev(Device)
+  size_^ := d.cardSize
+  res^ := Disks.Ok
+end GetSize
+
+// Handle optional device messages.
+procedure Handle(dev: Disks.Device; msg: pointer to Disks.Message; res: pointer to int32)
+begin
+  res^ := Disks.Unsupported
+end Handle
+
+// ---- MBR Partition Detection ----
+
+(** Detect an AOS partition by reading the MBR (sector 0).
+If a valid MBR signature (55AAH) is found, scan the four partition
+table entries for the first non-FAT, non-empty partition and set
+partOffset to its start LBA.
+If no MBR is found, partOffset remains 0 (whole disk = AOS). *)
+procedure DetectPartition(d: Device)
+  var
+    mbr: array 512 of char
+    r, i, ptype, lba, ofs: int32
+begin
+  partOffset := 0
+  r := ReadBlock(d, 0, @mbr, 0)
+  if r # 0 then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("MBR read failed, using whole disk")
+    Kernel.WriteLn()
+    return
+  end
+
+  // Check MBR signature: bytes 510=55H, 511=AAH
+  if (ord(mbr[510]) # 85) or (ord(mbr[511]) # 170) then
+    Kernel.WriteString(Header)
+    Kernel.WriteString("no MBR found, using whole disk")
+    Kernel.WriteLn()
+    return
+  end
+
+  // Scan 4 partition entries at offsets 446, 462, 478, 494
+  i := 0
+  while i < 4 do
+    ofs := 446 + i * 16
+    ptype := val(int32, ord(mbr[ofs + 4]))
+    if (ptype # 0) & (ptype # 1) & (ptype # 4) & (ptype # 6) & (ptype # 11) & (ptype # 12) & (ptype # 14) & (ptype # 238) then
+      // not empty
+      // not FAT12/16
+      // not FAT32/LBA
+      // not GPT protective
+
+      // LBA start at bytes 8..11 of the entry (little-endian)
+      lba := val(int32, ord(mbr[ofs + 8])) + sigc(shl(val(int16, ord(mbr[ofs + 9])), 8)) + sigc(shl(val(int16, ord(mbr[ofs + 10])), 16)) + sigc(shl(val(int16, ord(mbr[ofs + 11])), 24))
+
+      if lba > 0 then
+        partOffset := lba
+        Kernel.WriteString(Header)
+        Kernel.WriteString("AOS partition at LBA ")
+        Kernel.WriteInt(partOffset, 1)
+        Kernel.WriteLn()
+        return
+      end
+    end
+
+    inc(i)
+  end
+
+  Kernel.WriteString(Header)
+  Kernel.WriteString("no AOS partition found, using whole disk")
+  Kernel.WriteLn()
+end DetectPartition
+
+procedure Init()
+  var
+    ok: boolean
+begin
+  partOffset := 0
+  newgc(dev0)
+  Disks.InitDevice(dev0, "SD0")
+  copy(@dev0.desc, "BCM2835 EMMC SD card", 64)
+  dev0.cardRCA := 0
+  dev0.sdhc := false
+  dev0.cardSize := 0
+  dev0.lastR0 := 0
+  dev0.lastR1 := 0
+  dev0.lastR2 := 0
+  dev0.lastR3 := 0
+  dev0.lastError := 0
+  dev0.lastSuccess := false
+
+  ok := InitCard(dev0)
+  if ok then
+    // Detect AOS partition from MBR before registering
+    DetectPartition(dev0)
+
+    dev0.blockSize := BS
+    dev0.flags := {}
+    dev0.transfer := Transfer
+    dev0.getSize := GetSize
+    dev0.handle := Handle
+    Disks.Register(dev0)
+    Kernel.WriteString(Header)
+    Kernel.WriteString("SD0 registered")
+    Kernel.WriteLn()
+  else
+    Kernel.WriteString(Header)
+    Kernel.WriteString("init failed, no device registered")
+    Kernel.WriteLn()
+  end
+end Init
+
+begin
+  Modules.Register("EMMCDisks", nil)
+  Init()
+end EMMCDisks.
