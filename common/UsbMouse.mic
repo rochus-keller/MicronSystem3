@@ -1,0 +1,262 @@
+(* ETH Oberon, Copyright 1990-2003 Computer Systems Institute, ETH Zurich, CH-8092 Zurich.
+Refer to the license.txt file provided with this distribution. *)
+
+(*
+Native Oberon Usb mouse support
+
+Reference: http://www.usb.org
+
+30.09.2000 cp first release
+18.10.2000 cp fix packetsize of interrupt endpoint and add warning message if mouse fails
+*)
+
+module UsbMouse [level=5]
+
+import Usb, Kernel, Input, Modules
+// portable *
+// cp *
+
+const
+  VersionString = "Usb Mousedriver 1.0"
+
+type
+  AnyPtr = pointer to byte // helper type for Oberon addresses and SYSTEM.PTR
+
+  Mouse = pointer to MouseDesc
+
+  MouseDesc = record
+    Device: Usb.UsbDevice
+    Req: Usb.UsbTReq
+    Message: array 64 of char
+    isTrackpoint: boolean
+    next: Mouse
+  end
+
+var
+  MouseDriver: Usb.UsbDriver
+  MouseList: Mouse
+  x, y: int32 // Input expects a position, the mouse reports a movement
+  buttons: set // Input expects the button state, HID reports it on change
+  started: boolean
+
+procedure MouseInputPoller(keys: pointer to set; dx, dy, dz: pointer to int16): boolean
+
+  var
+    ActionFlag: boolean
+    act: Mouse
+    mx, my: int32
+begin
+  if MouseList = nil then
+    return false // save some time
+  end
+
+  ActionFlag := false
+  if ~started then
+    started := true
+    x := Kernel.FBWidth() div 2
+    y := Kernel.FBHeight() div 2
+    ActionFlag := true
+  end
+  mx := 0
+  my := 0
+  dz^ := 0
+  keys^ := {}
+  act := MouseList
+
+  while act # nil do
+    if act.Req # nil then
+      Usb.OpProbeTrans(act.Req) // poll it
+      if act.Req.Status * Usb.ResInProgress = {} then
+        if (act.Req.Status * (Usb.ResOK + Usb.ResShortPacket) # {}) & (act.Req.BufferLen >= 3) then
+          if act.isTrackpoint then
+            // Lenovo TrackPoint uses Report Protocol. Byte 0 is Report ID.
+            if val(int32, ord(act.Message[0])) = 1H then
+              // Report ID 1 is the TrackPoint
+              buttons := {}
+              inc(mx, val(int32, val(int8, ord(act.Message[2]))))
+              inc(my, val(int32, val(int8, ord(act.Message[3]))))
+              if bset(val(uint32, ord(act.Message[1]))) * {0} # {} then
+                buttons := buttons + {2}
+              end
+              if bset(val(uint32, ord(act.Message[1]))) * {1} # {} then
+                buttons := buttons + {0}
+              end
+              if bset(val(uint32, ord(act.Message[1]))) * {2} # {} then
+                buttons := buttons + {1}
+              end
+              ActionFlag := true
+            end
+
+          else
+            // Standard Boot Protocol Mouse
+            buttons := {}
+            inc(mx, val(int32, val(int8, ord(act.Message[1]))))
+            inc(my, val(int32, val(int8, ord(act.Message[2]))))
+            dz^ := dz^ + val(int16, val(int8, ord(act.Message[3])))
+            if bset(val(uint32, ord(act.Message[0]))) * {0} # {} then
+              buttons := buttons + {2}
+            end
+            if bset(val(uint32, ord(act.Message[0]))) * {1} # {} then
+              buttons := buttons + {0}
+            end
+            if bset(val(uint32, ord(act.Message[0]))) * {2} # {} then
+              buttons := buttons + {1}
+            end
+            ActionFlag := true
+          end
+
+          Usb.OpRestartInterrupt(act.Req)
+        else
+          Kernel.WriteString("Usb Mouse error. Disabling mouse polling for this mouse.")
+          Kernel.WriteLn()
+          Usb.OpDeleteTrans(act.Req)
+          act.Req := nil
+          ActionFlag := true // Important! Stops polling if an error occurs during a mouse-click
+        end
+      end
+    end
+
+    act := act.next
+  end
+
+  inc(x, mx)
+  inc(y, my) // HID counts the y axis from the top, like Input
+  if x < 0 then x := 0 end
+  if y < 0 then y := 0 end
+  if x >= Kernel.FBWidth() then x := Kernel.FBWidth() - 1 end
+  if y >= Kernel.FBHeight() then y := Kernel.FBHeight() - 1 end
+  keys^ := buttons
+  dx^ := val(int16, x)
+  dy^ := val(int16, y)
+
+  return ActionFlag
+end MouseInputPoller
+
+procedure MouseProbe(dev: Usb.UsbDevice; intfc: int16)
+
+  var
+    if_: Usb.UsbDeviceInterface
+    m: Mouse
+    req: Usb.UsbTReq
+    isTrackpoint: boolean
+begin
+  if_ := dev.ActConfiguration.Interfaces[intfc]
+
+  if if_.bInterfaceClass # 3 then
+    return
+  end
+  if if_.bNumEndpoints # 1 then
+    return
+  end
+
+  isTrackpoint := (dev.Descriptor.idVendor = 6127) & ((dev.Descriptor.idProduct = 24585) or (dev.Descriptor.idProduct = 24647) or (dev.Descriptor.idProduct = 24814) or (dev.Descriptor.idProduct = 24801)) & (if_.bInterfaceNumber = 1)
+
+  // Check if it is a Standard Boot Mouse OR the Lenovo TrackPoint
+  if ~((if_.bInterfaceSubClass = 1) & (if_.bInterfaceProtocol = 2)) & ~isTrackpoint then
+    return
+  end
+
+  Kernel.WriteString("Usb Mouse found.")
+  Kernel.WriteLn()
+
+  if_.Driver := MouseDriver
+
+  newgc(m)
+  newgc(req)
+
+  m.Device := dev
+  m.Req := req
+  m.isTrackpoint := isTrackpoint
+  m.next := MouseList
+
+  // Start the interrupt transaction
+
+  req.Device := dev
+  req.Endpoint := val(int16, val(int32, ord(bset(usig(if_.Endpoints[0].bEndpointAddress)) * {0,1,2,3,7})))
+  req.Typ := Usb.TransferInterrupt
+  req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: req.Buffer := SYSTEM.ADR(m.Message[0]); *) := cast(AnyPtr, @m.Message[0])
+  req.BufferLen := dev.MaxPacketSizeIn[band(req.Endpoint, 15)]
+  req.Timeout := 0
+  req.IRQInterval := if_.Endpoints[0].bInterval
+  Usb.OpTransReq(req)
+
+  // Add this mouse to the polling list
+
+  MouseList := m
+end MouseProbe
+
+procedure MouseDisconnect(dev: Usb.UsbDevice)
+
+  var
+    tmp, last: Mouse
+begin
+  Kernel.WriteString("Usb Mouse disconnecting.")
+  Kernel.WriteLn()
+
+  tmp := MouseList
+  last := nil
+
+  while tmp # nil do
+    if tmp.Device = dev then
+      if tmp.Req # nil then
+        Usb.OpDeleteTrans(tmp.Req)
+      end
+      if last = nil then
+        MouseList := tmp.next
+      else
+        last.next := tmp.next
+      end
+      tmp := tmp.next
+    else
+      last := tmp
+      tmp := tmp.next
+    end
+  end
+end MouseDisconnect
+
+procedure Init*()
+begin
+end Init
+
+// dummy
+
+procedure Cleanup()
+
+  var
+    act: Mouse
+begin
+  act := MouseList
+  while act # nil do
+    if act.Req # nil then
+      Usb.OpDeleteTrans(act.Req)
+      act.Req := nil
+    end
+    act := act.next
+  end
+
+  Input.RemoveMouse(MouseInputPoller)
+  Usb.RemoveDriver(MouseDriver)
+end Cleanup
+
+type CMD_ = procedure()
+
+procedure cmd_*(i: int32; name: ^array 32 of char): CMD_
+begin
+  if i = 0 then if name # nil then name^ := "Init" end return Init end
+  return nil
+end cmd_
+
+begin
+  Modules.Register("UsbMouse", cmd_)
+  MouseList := nil
+
+  newgc(MouseDriver)
+  copy(@MouseDriver.DriverName, VersionString, 32)
+  MouseDriver.OpProbe := MouseProbe
+  MouseDriver.OpDisconnect := MouseDisconnect
+  Usb.RegisterDriver(MouseDriver)
+
+  Input.AddMouse(MouseInputPoller)
+
+  Kernel.InstallTermHandler(Cleanup)
+end UsbMouse.

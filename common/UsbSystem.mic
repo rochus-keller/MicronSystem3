@@ -1,0 +1,62 @@
+(* ETH Oberon, Copyright 1990-2003 Computer Systems Institute, ETH Zurich, CH-8092 Zurich.
+Refer to the license.txt file provided with this distribution. *)
+
+(*
+Native Oberon UsbSystem (User frontend, Hub poller)
+
+Reference: http://www.usb.org
+
+17.11.2000 cp first release
+*)
+
+module UsbSystem [level=5]
+
+import Kernel, Oberon, Input, Usb, UsbDriver, Modules
+// portable *
+// cp *
+
+var
+  UsbTask: Oberon.Task
+
+procedure OberonHandler(me: Oberon.Task)
+begin
+  me.time := Oberon.Time() + Input.TimeUnit div 3i2 // 3 times a second
+  Usb.Connect()
+end OberonHandler
+
+procedure Cleanup()
+begin
+  if UsbTask # nil then
+    Oberon.Remove(UsbTask)
+    UsbTask := nil
+  end
+end Cleanup
+
+procedure Start*()
+begin
+end Start
+
+type CMD_ = procedure()
+
+procedure cmd_*(i: int32; name: ^array 32 of char): CMD_
+begin
+  if i = 0 then if name # nil then name^ := "Start" end return Start end
+  return nil
+end cmd_
+
+begin
+  Modules.Register("UsbSystem", cmd_)
+  // dummy
+
+  UsbDriver.Init()
+
+  Usb.Connect()
+
+  Kernel.InstallTermHandler(Cleanup)
+
+  newgc(UsbTask)
+  UsbTask.time := Oberon.Time()
+  UsbTask.safe := false
+  UsbTask.handle := OberonHandler
+  Oberon.Install(UsbTask)
+end UsbSystem.

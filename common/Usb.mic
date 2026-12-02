@@ -1,0 +1,1658 @@
+(* ETH Oberon, Copyright 1990-2003 Computer Systems Institute, ETH Zurich, CH-8092 Zurich.
+Refer to the license.txt file provided with this distribution. *)
+
+(*
+Native Oberon Usb core support
+
+Reference: http://www.usb.org
+
+30.09.2000 cp first release
+17.10.2000 cp Removed the oberon task (=> Import of Oberon and Input module not needed anymore)
+Usb.Connect will now be called from an other module periodically
+18.10.2000 cp add new result code and two arrays for easier&faster access to the pipes maxpacketsizes,
+Usb.Info: some cosmetic changes (no long lines for Kernel.Log)
+20.10.2000 cp modified "handy" helper procedures, so that they don't invite people to fragment the memory
+(one has to pass an (empty) TReq record, this is not anymore allocated on the fly by Usb.Mod)
+*)
+
+module Usb [level=5]
+
+import Kernel, Modules
+// portable *
+// cp *
+
+// Oberon USB specific hub port status bits *
+
+const
+  PortStatusDevicePresent* = {0}
+  PortStatusEnabled* = {1}
+  PortStatusLowSpeed* = {2}
+  PortStatusHighSpeed* = {3}
+  PortStatusReset* = {4}
+  PortStatusError* = {5}
+
+  // Transfer types for TReq *
+
+  TransferControl* = 1
+  TransferInterrupt* = 2
+  TransferBulk* = 3
+  TransferISO* = 4
+
+  // Result codes for TReq *
+
+  ResOK* = {0}
+  ResNAK* = {1}
+  ResCRCTimeout* = {2}
+  ResBitStuff* = {3}
+  ResStalled* = {4}
+  ResDataBuffer* = {5}
+  ResBabble* = {6}
+  ResShortPacket* = {7}
+  ResInProgress* = {8}
+  ResInternal* = {9}
+  ResDisconnect* = {10}
+
+  // Constants defined in Usb Specification 1.1 / 2.0 *
+
+  CommandGetStatus* = 0
+  CommandClearFeature* = 1
+  CommandSetFeature* = 3
+  CommandSetAddress* = 5
+  CommandGetDescriptor* = 6
+  CommandSetDescriptor* = 7
+  CommandGetConfiguration* = 8
+  CommandSetConfiguration* = 9
+  CommandGetInterface* = 10
+  CommandSetInterface* = 11
+  CommandSynchFrame* = 12
+
+  DescriptorDevice* = 1
+  DescriptorConfiguration* = 2
+  DescriptorString* = 3
+  DescriptorInterface* = 4
+  DescriptorEndpoint* = 5
+  DescriptorHub* = 41
+
+  FeatureDeviceRemoteWakeup* = 1
+  FeatureEndpointHalt* = 0
+
+  // Usb HID Specification *
+
+  CommandGetReport* = 1
+  CommandGetIdle* = 2
+  CommandGetProtocol* = 3
+  CommandSetReport* = 9
+  CommandSetIdle* = 10
+  CommandSetProtocol* = 11
+
+  ReportTypeInput* = 1
+  ReportTypeOutput* = 2
+  ReportTypeFeature* = 3
+
+// Usb host controller *
+
+type
+  AnyPtr = pointer to byte // helper type for Oberon addresses and SYSTEM.PTR
+
+  UsbController* = pointer to UsbControllerDesc
+
+  // Root Hub operations *
+
+  // Transfer operations *
+
+  // Internal data
+
+  // Usb Device Driver *
+
+  UsbDriver* = pointer to UsbDriverDesc
+
+  // information about an attached Usb device *
+
+  UsbDevice* = pointer to UsbDeviceDesc
+
+  // private, so every transaction can only be started by Usb.Mod
+
+  // UsbDeviceDescriptor: As specified in the Universal Serial Bus Specification 1.1/2.0 *
+
+  UsbDeviceDescriptor* = pointer to UsbDeviceDescriptorDesc
+
+  // As specified in the Universal Serial Bus Specification 1.1/2.0 *
+
+  UsbDeviceConfiguration* = pointer to UsbDeviceConfigurationDesc
+
+  (** UsbDeviceInterface: As specified in the Universal Serial Bus Specification 1.1/2.0
+
+  Oberon Usb addition: "Driver" points to the device driver for this interface, NIL means no driver (yet) attached
+  to this interface
+
+  **)
+
+  UsbDeviceInterface* = pointer to UsbDeviceInterfaceDesc
+
+  // UsbDeviceEndpoint: As specified in the Universal Serial Bus Specification 1.1/2.0 *
+
+  UsbDeviceEndpoint* = pointer to UsbDeviceEndpointDesc
+
+  // RECORD where host controllers can store host controller specific data *
+
+  UsbConSpecData* = pointer to UsbConSpecDataDesc
+
+  // Information about a transfer request *
+
+  UsbTReq* = pointer to UsbTReqDesc
+
+  UsbControllerDesc* = object
+    OpReset*: procedure(con: UsbController)
+    OpGetPortStatus*: procedure(con: UsbController; port: int16): set
+    OpGetPortCount*: procedure(con: UsbController): int16
+    OpEnablePort*, OpDisablePort*: procedure(con: UsbController; port: int16)
+
+    OpSendReq*, OpProbeTrans*, OpDeleteTrans*, OpRestartInterrupt*: procedure(con: UsbController; req: UsbTReq)
+
+    RootHub*: UsbDevice
+    AdrRange: array 128 of boolean
+    ActiveState: boolean
+    next: UsbController
+  end
+
+  UsbDriverDesc* = record
+
+    DriverName*: array 32 of char
+    OpProbe*: procedure(dev: UsbDevice; interface_: int16)
+    OpDisconnect*: procedure(dev: UsbDevice)
+    next: UsbDriver
+  end
+
+  UsbDeviceDesc* = record
+
+    Address*: int16
+    LowSpeed*, HighSpeed*: boolean
+
+    Descriptor*: UsbDeviceDescriptor
+    Configurations*: pointer to array of UsbDeviceConfiguration
+    ActConfiguration*: UsbDeviceConfiguration
+    DataToggleIn*, DataToggleOut*: array 16 of boolean
+
+    MaxPacketSizeIn*, MaxPacketSizeOut*: array 16 of int16
+
+    Controller: UsbController
+    Port*: int16
+    Parent*: UsbDevice
+    HubFlag: boolean
+    Ports, HubTime2Good: int16
+
+    HubPortDevices: pointer to array of UsbDevice
+    HubPortPermanentDisabled: pointer to array of boolean
+  end
+
+  UsbDeviceDescriptorDesc* = record
+
+    bcdUSB*, bDeviceClass*, bDeviceSubClass*, bDeviceProtocol*, bMaxPacketSize0*, idVendor*, idProduct*, bcdDevice*, iManufacturer*, iProduct*, iSerialNumber*, bNumConfigurations*: int16
+  end
+
+  UsbDeviceConfigurationDesc* = record
+
+    wTotalLength*, bNumInterfaces*, bConfigurationValue*, iConfiguration*: int16
+
+    bmAttributes*: set
+    MaxPower*: int16
+    Interfaces*: pointer to array of UsbDeviceInterface
+  end
+
+  UsbDeviceInterfaceDesc* = record
+
+    bInterfaceNumber*, bAlternateSetting*, bNumEndpoints*, bInterfaceClass*, bInterfaceSubClass*, bInterfaceProtocol*, iInterface*, NumAlternateInterfaces*: int16
+
+    AlternateInterfaces*: pointer to array of UsbDeviceInterface
+    Endpoints*: pointer to array of UsbDeviceEndpoint
+    Driver*: UsbDriver
+  end
+
+  UsbDeviceEndpointDesc* = record
+
+    bEndpointAddress*: int16
+    bmAttributes*: set
+    wMaxPacketSize*, bInterval*: int16
+  end
+
+  UsbConSpecDataDesc* = object
+  end
+
+  UsbTReqDesc* = record
+
+    Device*: UsbDevice
+    Endpoint*, Typ*: int16
+
+    Status*: set
+    Buffer*: AnyPtr
+    BufferLen*: int32
+    ControlMessage*: AnyPtr
+    IRQInterval*: int16
+    Timeout*: int32
+    ConSpec*: UsbConSpecData
+    next*: UsbTReq
+  end
+
+var
+  UsbControllerList: UsbController
+  UsbDriverList: UsbDriver
+  ConnectReq: UsbTReq // this TReq will be used by the hub driver
+
+procedure ^ OpSendControl*(req: UsbTReq; dev: UsbDevice; endpoint: int16; msg: pointer to array of char; buf: pointer to array of char; buf_len: int32; ofs, len_, timeout: int32): set
+procedure ^ OpPowerPort(hub: UsbDevice; port: int16): boolean
+procedure ^ ConnectHub(hub: UsbDevice)
+procedure ^ RegisterDevice(parentdev: UsbDevice; port: int16; dev: UsbDevice)
+procedure ^ RemoveDevice(dev: UsbDevice)
+procedure ^ FreeAddress(con: UsbController; adr: int16)
+procedure ^ GetDescriptor(dev: UsbDevice; typ, descriptor, index, len_: int16; buf: pointer to array of char; buf_len: int32): boolean
+procedure ^ FindNewDevice(hub: UsbDevice; port: int16): UsbDevice
+procedure ^ ProbeDrivers()
+
+// =========================================================================
+// Some helpers
+// =========================================================================
+
+// Kernel.WriteHex (or was it PrintHex?) show pads with too many zeros, not handy
+
+procedure PrintHex(was: int32)
+  var
+    z, d, h, i: int32
+begin
+  z := 0
+  d := 16i1 * 16i1 * 16i1 * 16i1 * 16i1 * 16i1 * 16i1 // what a quick hack
+  for i := 0 to 7 do
+    h := band(obdiv(was, d), 15)
+    if (z = 1) or (h # 0) or (i = 7) then
+      z := 1
+      if h < 10 then
+        Kernel.WriteInt(h, 0)
+      else
+        Kernel.WriteChar(chr(val(int32, ord("A")) + h - 10))
+      end
+    end
+
+    d := asr(d, 4)
+  end
+end PrintHex
+
+procedure MilliWait(ms: int32)
+
+  var
+    t: Kernel.MilliTimer
+begin
+  Kernel.SetTimer(@t, ms)
+  repeat
+  until Kernel.Expired(@t)
+  // active wait - not very efficient - could do some FFT for seti@home here :)
+end MilliWait
+
+// =========================================================================
+// Debugging support
+// =========================================================================
+
+(* I don't delete it, because it is perhaps useful for further development
+
+PROCEDURE HumanDevice(dev : UsbDevice);
+VAR
+i,k,n : INTEGER;
+BEGIN
+
+Out.String("Address: "); Out.Int(dev.Address, 0); Out.Ln;
+Out.String("# Configurations: "); Out.Int(dev.Descriptor.bNumConfigurations, 0); Out.Ln;
+
+FOR i:=0 TO dev.Descriptor.bNumConfigurations - 1 DO
+Out.String (" Configuration "); Out.Int(i, 0); Out.String(":"); Out.Ln;
+Out.String(" Interfaces: "); Out.Int(dev.Configurations[i].bNumInterfaces, 0); Out.Ln;
+FOR k:=0 TO dev.Configurations[i].bNumInterfaces - 1 DO
+Out.String("  Interface: "); Out.Int(k, 0); Out.String(":"); Out.Ln;
+Out.String("  Class: "); PrintHex(dev.Configurations[i].Interfaces[k].bInterfaceClass); Out.Ln;
+Out.String("H  SubClass: "); PrintHex(dev.Configurations[i].Interfaces[k].bInterfaceSubClass); Out.Ln;
+Out.String("H  Protocol: "); Out.Int(dev.Configurations[i].Interfaces[k].bInterfaceProtocol, 0); Out.Ln;
+Out.String("  Endpoints: "); Out.Int(dev.Configurations[i].Interfaces[k].bNumEndpoints, 0); Out.Ln;
+FOR n:=0 TO dev.Configurations[i].Interfaces[k].bNumEndpoints -1 DO
+Out.String("   Endpoint: "); Out.Int(n, 0); Out.String(":"); Out.Ln;
+Out.String("   Address: "); Out.Int(dev.Configurations[i].Interfaces[k].Endpoints[n].bEndpointAddress, 0); Out.Ln;
+END;
+END;
+END;
+
+END HumanDevice;
+
+PROCEDURE HumanPortStatus(status : SET);
+BEGIN
+
+Out.String("Port Status:"); Out.Ln;
+
+IF (status * PortStatusDevicePresent) # {} THEN Out.String("  DevicePresent"); Out.Ln; END;
+IF (status * PortStatusEnabled) # {} THEN Out.String("  Port enabled"); Out.Ln; END;
+IF (status * PortStatusLowSpeed) # {} THEN Out.String("  Lowspeed"); Out.Ln; END;
+IF (status * PortStatusHighSpeed) # {} THEN Out.String("  Highspeed"); Out.Ln; END;
+IF (status * PortStatusReset) # {} THEN Out.String("  in Reset"); Out.Ln; END;
+IF (status * PortStatusError) # {} THEN Out.String("  Port Status Error"); Out.Ln; END;
+
+END HumanPortStatus;
+
+*)
+
+// ========================================================================= *
+// Entrypoints for controllers                                                                                   *
+// ========================================================================= *
+
+procedure RegisterController*(con: UsbController)
+
+  var
+    i: int16
+    hubdev: UsbDevice
+begin
+  newgc(hubdev)
+
+  hubdev.Controller := con
+  hubdev.Parent := hubdev
+  hubdev.HubFlag := true
+  hubdev.Ports := con.OpGetPortCount(con)
+  newgc(hubdev.HubPortDevices, hubdev.Ports)
+  newgc(hubdev.HubPortPermanentDisabled, hubdev.Ports)
+
+  con.RootHub := hubdev
+
+  for i := 0 to 127 do
+    con.AdrRange[i] := false
+  end
+
+  con.ActiveState := true
+
+  con.next := UsbControllerList
+  UsbControllerList := con
+
+  // Connect();
+end RegisterController
+
+procedure RemoveController*(con: UsbController)
+
+  var
+    p, q: UsbController
+begin
+  con.ActiveState := false
+
+  RemoveDevice(con.RootHub)
+
+  if UsbControllerList = con then
+    UsbControllerList := con.next
+  else
+    q := UsbControllerList
+    p := q.next
+    while (p # nil) & (p # con) do
+      q := p
+      p := p.next
+    end
+    if p # nil then
+      q.next := p.next
+    end
+  end
+end RemoveController
+
+// ========================================================================= *
+// Entrypoints for drivers                                                                                         *
+// ========================================================================= *
+
+procedure RegisterDriver*(drv: UsbDriver)
+begin
+  if val(int16, 32) = 0 then
+    halt(303)
+  end
+
+  drv.next := UsbDriverList
+  UsbDriverList := drv
+  ProbeDrivers()
+end RegisterDriver
+
+procedure RemoveDriverChain(dev: UsbDevice; drv: UsbDriver)
+
+  var
+    n: int16
+begin
+  if dev.HubFlag then
+    for n := 0 to dev.Ports - 1 do
+      if dev.HubPortDevices[n] # nil then
+        RemoveDriverChain(dev.HubPortDevices[n], drv)
+      end
+    end
+
+  else
+    for n := 0 to dev.ActConfiguration.bNumInterfaces - 1 do
+      if dev.ActConfiguration.Interfaces[n].Driver = drv then
+        dev.ActConfiguration.Interfaces[n].Driver := nil
+        // and configure drive to init state - hack - todo
+      end
+    end
+  end
+end RemoveDriverChain
+
+procedure RemoveDriver*(drv: UsbDriver)
+
+  var
+    p, q: UsbDriver
+    con: UsbController
+begin
+  con := UsbControllerList
+
+  while con # nil do
+    RemoveDriverChain(con.RootHub, drv)
+    con := con.next
+  end
+
+  if UsbDriverList = drv then
+    UsbDriverList := drv.next
+  else
+    q := UsbDriverList
+    p := q.next
+    while (p # nil) & (p # drv) do
+      q := p
+      p := p.next
+    end
+    if p # nil then
+      q.next := p.next
+    end
+  end
+end RemoveDriver
+
+// ========================================================================= *
+// Wrappers to hide controllers (so drivers cannot talk directly to them)               *
+// ========================================================================= *
+
+procedure OpTransReq*(req: UsbTReq)
+begin
+  if req.Device.Controller.ActiveState = false then
+    req.Status := ResDisconnect
+  else
+    req.Device.Controller.OpSendReq(req.Device.Controller, req)
+  end
+end OpTransReq
+
+procedure OpProbeTrans*(req: UsbTReq)
+begin
+  if req.Device.Controller.ActiveState = false then
+    req.Status := ResDisconnect
+  else
+    req.Device.Controller.OpProbeTrans(req.Device.Controller, req)
+  end
+end OpProbeTrans
+
+procedure OpDeleteTrans*(req: UsbTReq)
+begin
+  if req.Device.Controller.ActiveState = false then
+    req.Status := ResDisconnect
+  else
+    req.Device.Controller.OpDeleteTrans(req.Device.Controller, req)
+  end
+end OpDeleteTrans
+
+procedure OpRestartInterrupt*(req: UsbTReq)
+begin
+  if req.Device.Controller.ActiveState = false then
+    req.Status := ResDisconnect
+  else
+    req.Device.Controller.OpRestartInterrupt(req.Device.Controller, req)
+  end
+end OpRestartInterrupt
+
+// ========================================================================= *
+// Helpers (not essential, but handy)                                                                       *
+// ========================================================================= *
+
+procedure ClearHalt*(req: UsbTReq; dev: UsbDevice; endpoint: int16): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+begin
+  if bset(usig(endpoint)) * {7} = {} then
+    dev.DataToggleOut[band(endpoint, 15)] := false
+  else
+    dev.DataToggleIn[band(endpoint, 15)] := false
+  end
+
+  Message[0] := 2X // Recipient is endpoint
+  Message[1] := 1X
+  Message[2] := 0X
+  Message[3] := 0X
+  Message[4] := chr(endpoint)
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+
+  res := OpSendControl(req, dev, 0, @Message, @Message, 8, 0, 0, 500)
+
+  return res = ResOK
+end ClearHalt
+
+procedure SetIdle*(req: UsbTReq; dev: UsbDevice; if_: int16): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+begin
+  Message[0] := "!"
+  Message[1] := 0AX
+  Message[2] := 0X // applicable to all reports
+  Message[3] := 0X // indefinite duration
+  Message[4] := chr(dev.ActConfiguration.Interfaces[if_].bInterfaceNumber)
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+
+  res := OpSendControl(req, dev, 0, @Message, @Message, 8, 0, 0, 500)
+
+  return res = ResOK
+end SetIdle
+
+procedure SetProtocol*(req: UsbTReq; dev: UsbDevice; if_, proto: int16): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+begin
+  Message[0] := "!"
+  Message[1] := 0BX
+  Message[2] := chr(proto)
+  Message[3] := chr(sigc(shr(val(int32, proto), 8)))
+  Message[4] := chr(dev.ActConfiguration.Interfaces[if_].bInterfaceNumber)
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+
+  res := OpSendControl(req, dev, 0, @Message, @Message, 8, 0, 0, 500)
+
+  return res = ResOK
+end SetProtocol
+
+procedure SetReport*(req: UsbTReq; dev: UsbDevice; if_, rtype, rid: int16; buff: pointer to array of char; buff_len: int32; ofs, len_: int16): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+begin
+  Message[0] := "!"
+  Message[1] := 9X
+  Message[2] := chr(rid)
+  Message[3] := chr(rtype)
+  Message[4] := chr(dev.ActConfiguration.Interfaces[if_].bInterfaceNumber)
+  Message[5] := 0X
+  Message[6] := chr(len_)
+  Message[7] := chr(sigc(shr(val(int32, len_), 8)))
+
+  res := OpSendControl(req, dev, 0, @Message, buff, buff_len, ofs, len_, 500)
+
+  return res = ResOK
+end SetReport
+
+// Blocking interrupt support *
+// This is not essential - Just handy so that you don't have to build the TReq yourself *
+
+procedure OpSendInterrupt*(req: UsbTReq; dev: UsbDevice; endpoint: int16; buf: pointer to array of char; buf_len: int32; ofs, len_, timeout: int32; irqintervall: int16): set
+begin
+  if dev.Controller.ActiveState = false then
+    return ResDisconnect
+  end
+
+  if buf_len < len_ + ofs then
+    Kernel.WriteString("Usb OpSendInterrupt: buffer too short")
+    Kernel.WriteLn()
+    halt(303)
+  end
+
+  req.Device := dev
+  req.Endpoint := endpoint
+  req.Typ := TransferInterrupt
+  req.Buffer := cast(AnyPtr, @buf[ofs])
+  req.BufferLen := len_
+  req.Timeout := timeout
+  req.IRQInterval := irqintervall
+
+  dev.Controller.OpSendReq(req.Device.Controller, req)
+
+  return req.Status
+end OpSendInterrupt
+
+// Blocking control support *
+// This is not essential - Just handy so that you don't have to build the TReq yourself *
+
+procedure OpSendControl*(req: UsbTReq; dev: UsbDevice; endpoint: int16; msg: pointer to array of char; buf: pointer to array of char; buf_len: int32; ofs, len_, timeout: int32): set
+begin
+  if dev.Controller.ActiveState = false then
+    return ResDisconnect
+  end
+
+  if buf_len < len_ + ofs then
+    Kernel.WriteString("Usb OpSendControl: buffer too short")
+    Kernel.WriteLn()
+    halt(303)
+  end
+
+  req.Device := dev
+  req.Endpoint := endpoint
+  req.Typ := TransferControl
+  req.Buffer := cast(AnyPtr, @buf[ofs])
+  req.BufferLen := len_
+  req.ControlMessage := cast(AnyPtr, @msg[0])
+  req.Timeout := timeout
+
+  dev.Controller.OpSendReq(req.Device.Controller, req)
+
+  return req.Status
+end OpSendControl
+
+// Blocking bulk Support *
+// This is not essential - Just handy so that you don't have to build the TReq yourself *
+
+procedure OpSendBulk*(req: UsbTReq; dev: UsbDevice; endpoint: int16; buf: pointer to array of char; buf_len: int32; ofs, len_, timeout: int32): set
+begin
+  if dev.Controller.ActiveState = false then
+    return ResDisconnect
+  end
+
+  if buf_len < len_ + ofs then
+    Kernel.WriteString("Usb OpSendBulk: buffer too short")
+    Kernel.WriteLn()
+    halt(303)
+  end
+
+  req.Device := dev
+  req.Endpoint := endpoint
+  req.Typ := TransferBulk
+  req.Buffer := cast(AnyPtr, @buf[ofs])
+  req.BufferLen := len_
+  req.Timeout := timeout
+
+  dev.Controller.OpSendReq(req.Device.Controller, req)
+
+  return req.Status
+end OpSendBulk
+
+// =========================================================================
+// Integrated Hub driver
+// =========================================================================
+
+procedure HubDriverProbe(dev: UsbDevice): boolean
+
+  var
+    Buffer: array 8 of char
+    intfc: UsbDeviceInterface
+    res: boolean
+    i: int16
+begin
+  if dev.Descriptor.bNumConfigurations # 1 then
+    return false
+  end
+  if dev.Configurations[0].bNumInterfaces # 1 then
+    return false
+  end
+
+  intfc := dev.Configurations[0].Interfaces[0]
+
+  if intfc.bInterfaceClass # 9 then
+    return false
+  end
+  if intfc.bInterfaceSubClass # 0 then
+    return false
+  end
+  if intfc.bNumEndpoints # 1 then
+    return false
+  end
+  if intfc.bInterfaceProtocol > 2 then
+    return false
+  end
+
+  res := GetDescriptor(dev, 128i2 + 32i2, 41, 0, 8, @Buffer, 8)
+  if res = false then
+    return false
+  end
+
+  dev.Ports := val(int16, ord(Buffer[2]))
+  newgc(dev.HubPortDevices, dev.Ports)
+  newgc(dev.HubPortPermanentDisabled, dev.Ports)
+  dev.HubTime2Good := val(int16, ord(Buffer[5])) * 2 // PowerOn 2 PowerGood measured in 2ms steps
+
+  Kernel.WriteString("Usb: Hub with ")
+  Kernel.WriteInt(dev.Ports, 0)
+  Kernel.WriteString(" ports detected.")
+  Kernel.WriteLn()
+
+  dev.HubFlag := true
+
+  for i := 0 to dev.Ports - 1 do
+    dev.HubPortDevices[i] := nil
+    res := OpPowerPort(dev, i)
+  end
+
+  ConnectHub(dev)
+
+  return true
+end HubDriverProbe
+
+procedure OpGetPortStatus(hub: UsbDevice; port: int16): set
+
+  var
+    res, status: set
+    Message: array 8 of char
+    Buffer: array 4 of char
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+
+  if port > hub.Ports then
+    halt(303)
+  end
+
+  if hub.Parent = hub then
+    status := hub.Controller.OpGetPortStatus(hub.Controller, port)
+  else
+
+    Message[0] := 0A3X
+    Message[1] := 0X
+    Message[2] := 0X
+    Message[3] := 0X
+    Message[4] := chr(port + 1)
+    Message[5] := 0X
+    Message[6] := 4X
+    Message[7] := 0X
+
+    res := OpSendControl(ConnectReq, hub, 0i2 + 128i2, @Message, @Buffer, 4, 0, 4, 2000)
+    if res # ResOK then
+      return PortStatusError
+    end
+
+    status := {}
+    if bset(usig(val(int16, ord(Buffer[0])))) * {0} # {} then
+      status := status + PortStatusDevicePresent
+    end
+    if bset(usig(val(int16, ord(Buffer[0])))) * {1} # {} then
+      status := status + PortStatusEnabled
+    end
+    if bset(usig(val(int16, ord(Buffer[0])))) * {4} # {} then
+      status := status + PortStatusReset
+    end
+    if bset(usig(val(int16, ord(Buffer[1])))) * {1} # {} then
+      status := status + PortStatusLowSpeed
+    end
+    if bset(usig(val(int16, ord(Buffer[1])))) * {2} # {} then
+      status := status + PortStatusHighSpeed
+    end
+  end
+
+  return status
+end OpGetPortStatus
+
+procedure OpPowerPort(hub: UsbDevice; port: int16): boolean
+
+  var
+    res: set
+    Message: array 8 of char
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+
+  if hub.Parent = hub then
+    // hub.Controller.OpPowerPort(hub.Controller, port);
+    return true
+  else
+
+    Message[0] := "#"
+    Message[1] := 3X
+    Message[2] := 8X // Power port
+    Message[3] := 0X
+    Message[4] := chr(port + 1)
+    Message[5] := 0X
+    Message[6] := 0X
+    Message[7] := 0X
+
+    res := OpSendControl(ConnectReq, hub, 0, @Message, @Message, 8, 0, 0, 2000)
+
+    if res = ResOK then
+      MilliWait(hub.HubTime2Good)
+    end
+
+    return res = ResOK
+  end
+  return false // TODO o2m: Micron requires a result on all control paths
+end OpPowerPort
+
+// HUB FEATURE CLEAR HELPER
+procedure OpClearPortFeature(hub: UsbDevice; port, feature: int16): boolean
+  var
+    res: set
+    Message: array 8 of char
+begin
+  Message[0] := "#"
+  Message[1] := 1X
+  Message[2] := chr(feature)
+  Message[3] := 0X
+  Message[4] := chr(port + 1)
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+  res := OpSendControl(ConnectReq, hub, 0, @Message, @Message, 8, 0, 0, 2000)
+  return res = ResOK
+end OpClearPortFeature
+
+procedure OpEnablePort(hub: UsbDevice; port: int16): boolean
+  var
+    res: set
+    Message: array 8 of char
+    status: set
+    t: int16
+    res2: boolean
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+  if hub.Parent = hub then
+    hub.Controller.OpEnablePort(hub.Controller, port)
+    return true
+  end
+
+  // Send PORT_RESET
+  Message[0] := "#"
+  Message[1] := 3X
+  Message[2] := 4X
+  Message[3] := 0X
+  Message[4] := chr(port + 1)
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+  res := OpSendControl(ConnectReq, hub, 0, @Message, @Message, 8, 0, 0, 2000)
+  if res # ResOK then
+    Kernel.WriteString("Usb: could not reset hub port")
+    Kernel.WriteLn()
+    return false
+  end
+
+  // Wait for the Hub to physically complete the reset
+  t := 0
+  loop
+    MilliWait(50)
+    status := OpGetPortStatus(hub, port)
+    if status * PortStatusReset = {} then
+      exit
+    end
+    inc(t, 50)
+    if t >= 500 then
+      Kernel.WriteString("Usb: Port still in reset after 500ms")
+      Kernel.WriteLn()
+      return false
+    end
+  end
+
+  // USB 2.0 Spec MANDATES a 10ms Reset Recovery Interval before traffic. We wait 50ms to be safe.
+  MilliWait(50)
+
+  // Safely clear ALL change features so the Hub TT is fully unlocked
+  res2 := OpClearPortFeature(hub, port, 16) // C_PORT_CONNECTION
+  res2 := OpClearPortFeature(hub, port, 17) // C_PORT_ENABLE
+  res2 := OpClearPortFeature(hub, port, 18) // C_PORT_SUSPEND
+  res2 := OpClearPortFeature(hub, port, 19) // C_PORT_OVER_CURRENT
+  res2 := OpClearPortFeature(hub, port, 20) // C_PORT_RESET
+
+  // Give the TT state machine time to digest the cleared features
+  MilliWait(50)
+
+  status := OpGetPortStatus(hub, port)
+  if status * PortStatusEnabled = {} then
+    Kernel.WriteString("Usb: Could not enable hub port")
+    Kernel.WriteLn()
+    return false
+  end
+
+  return true
+end OpEnablePort
+
+procedure OpDisablePort(hub: UsbDevice; port: int16): boolean
+
+  var
+    res: set
+    Message: array 8 of char
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+
+  if hub.Parent = hub then
+
+    hub.Controller.OpDisablePort(hub.Controller, port)
+    return true
+
+  else
+
+    Message[0] := "#"
+    Message[1] := 1X
+    Message[2] := 1X // Clear Enable port
+    Message[3] := 0X
+    Message[4] := chr(port + 1)
+    Message[5] := 0X
+    Message[6] := 0X
+    Message[7] := 0X
+
+    res := OpSendControl(ConnectReq, hub, 0, @Message, @Message, 8, 0, 0, 2000)
+
+    return res = ResOK
+  end
+  return false // TODO o2m: Micron requires a result on all control paths
+end OpDisablePort
+
+// =========================================================================
+// The topology has changed - look for new devices/hangup not connected ports
+// =========================================================================
+
+procedure ConnectHub(hub: UsbDevice)
+
+  var
+    j, i: int16
+    dev: UsbDevice
+    status: set
+    res: boolean
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+
+  for j := 0 to hub.Ports - 1 do
+
+    status := OpGetPortStatus(hub, j)
+
+    if status * PortStatusError # {} then
+
+      Kernel.WriteString("Usb: FATAL could not get port status.")
+      Kernel.WriteLn()
+
+      if hub.HubPortDevices[j] # nil then
+        RemoveDevice(hub.HubPortDevices[j])
+        hub.HubPortDevices[j] := nil
+      end
+
+    elsif status * PortStatusReset # {} then
+
+      Kernel.WriteString("Usb: cannot connect port, port is in reset.")
+      Kernel.WriteLn()
+
+    elsif status * PortStatusEnabled = {} then
+
+      if hub.HubPortDevices[j] # nil then
+        RemoveDevice(hub.HubPortDevices[j])
+        hub.HubPortDevices[j] := nil
+      end
+
+      if status * PortStatusDevicePresent # {} then
+        if hub.HubPortPermanentDisabled[j] = false then
+          if OpEnablePort(hub, j) then
+            i := 4
+            loop
+              dev := FindNewDevice(hub, j)
+              if dev # nil then
+                exit
+              end
+              Kernel.WriteString("Usb: Retrying to connect device.")
+              Kernel.WriteLn()
+              dec(i)
+              if i = 0 then
+                exit
+              end
+              res := OpDisablePort(hub, j)
+              res := OpEnablePort(hub, j)
+            end
+
+            if dev = nil then
+              Kernel.WriteString("Usb: FATAL, disabling port. Replug connector of device!")
+              Kernel.WriteLn()
+              res := OpDisablePort(hub, j)
+              if ~res then
+                Kernel.WriteString("Usb: Port disabling failed.")
+                Kernel.WriteLn()
+              end
+              hub.HubPortPermanentDisabled[j] := true
+            else
+              // new device detected
+              dev.Port := j
+              RegisterDevice(hub, j, dev)
+              if HubDriverProbe(dev) = false then
+                ProbeDrivers()
+              end
+            end
+
+          else
+            Kernel.WriteString("Usb: Could not enable port.")
+            Kernel.WriteLn()
+            hub.HubPortPermanentDisabled[j] := true
+          end
+        end
+
+      else
+        hub.HubPortPermanentDisabled[j] := false // reset disabled status, as soon as user disconnects it
+      end
+
+    else
+
+      dev := hub.HubPortDevices[j]
+      if dev = nil then
+        Kernel.WriteString("Usb: Port was enabled, but usb software did not knew it!")
+        Kernel.WriteLn()
+      elsif dev.HubFlag then
+        ConnectHub(dev)
+      end
+    end
+  end
+end ConnectHub
+
+// ========================================================================= *
+// Call Usb.Connect if you want to start the tree scan manually                                     *
+// (e.g. call it from an Oberon.Taks periodically)                                                            *
+// ========================================================================= *
+
+procedure Connect*()
+
+  var
+    con: UsbController
+begin
+  con := UsbControllerList
+  while con # nil do
+    ConnectHub(con.RootHub)
+    con := con.next
+  end
+end Connect
+
+// =========================================================================
+// Topology handling stuff
+// =========================================================================
+
+procedure RegisterDevice(parentdev: UsbDevice; port: int16; dev: UsbDevice)
+begin
+  if ~parentdev.HubFlag then
+    halt(303)
+  end
+
+  dev.Parent := parentdev
+  parentdev.HubPortDevices[port] := dev
+end RegisterDevice
+
+procedure RemoveDevice(dev: UsbDevice)
+
+  var
+    n: int16
+    res: boolean
+begin
+  if dev.HubFlag then
+    for n := 0 to dev.Ports - 1 do
+      if dev.HubPortDevices[n] # nil then
+        RemoveDevice(dev.HubPortDevices[n])
+        if dev.Parent = dev then
+          res := OpDisablePort(dev, n) // only disable ports on root hubs
+        end
+        dev.HubPortDevices[n] := nil
+      end
+    end
+
+    if dev # dev.Parent then
+      FreeAddress(dev.Controller, dev.Address)
+    end
+  else
+    for n := 0 to dev.ActConfiguration.bNumInterfaces - 1 do
+      if dev.ActConfiguration.Interfaces[n].Driver # nil then
+        dev.ActConfiguration.Interfaces[n].Driver.OpDisconnect(dev)
+      end
+    end
+  end
+
+  FreeAddress(dev.Controller, dev.Address)
+end RemoveDevice
+
+procedure FindFreeAddress(con: UsbController): int16
+
+  var
+    i: int16
+begin
+  for i := 1 to 127 do
+    if con.AdrRange[i] = false then
+      con.AdrRange[i] := true
+      return i
+    end
+  end
+
+  return 0
+end FindFreeAddress
+
+procedure FreeAddress(con: UsbController; adr: int16)
+begin
+  con.AdrRange[adr] := false
+end FreeAddress
+
+procedure SetAddress(dev: UsbDevice; adr: int16): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+begin
+  Message[0] := 0X // Host to Device
+  Message[1] := 5X // Set Address
+  Message[2] := chr(adr) // Address
+  Message[3] := 0X
+  Message[4] := 0X
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+
+  res := OpSendControl(ConnectReq, dev, 0, @Message, @Message, 8, 0, 0, 1000)
+
+  if res = ResOK then
+    dev.Address := adr
+  end
+
+  return res = ResOK
+end SetAddress
+
+procedure SetConfiguration(dev: UsbDevice; conf: int16): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+    i, e, eadr: int16
+begin
+  Message[0] := 0X // Host to Device
+  Message[1] := 9X
+  Message[2] := chr(dev.Configurations[conf].bConfigurationValue)
+  Message[3] := 0X
+  Message[4] := 0X
+  Message[5] := 0X
+  Message[6] := 0X
+  Message[7] := 0X
+
+  res := OpSendControl(ConnectReq, dev, 0, @Message, @Message, 8, 0, 0, 500)
+
+  if res = ResOK then
+    dev.ActConfiguration := dev.Configurations[conf]
+
+    dev.MaxPacketSizeOut[0] := dev.Descriptor.bMaxPacketSize0
+    dev.MaxPacketSizeIn[0] := dev.Descriptor.bMaxPacketSize0
+
+    for i := 0 to dev.ActConfiguration.bNumInterfaces - 1 do
+      for e := 0 to dev.ActConfiguration.Interfaces[i].bNumEndpoints - 1 do
+        eadr := dev.ActConfiguration.Interfaces[i].Endpoints[e].bEndpointAddress
+        if bset(usig(eadr)) * {7} = {} then
+          dev.MaxPacketSizeOut[band(eadr, 15)] := dev.ActConfiguration.Interfaces[i].Endpoints[e].wMaxPacketSize
+        else
+          dev.MaxPacketSizeIn[band(eadr, 15)] := dev.ActConfiguration.Interfaces[i].Endpoints[e].wMaxPacketSize
+        end
+      end
+    end
+  end
+
+  return res = ResOK
+end SetConfiguration
+
+procedure GetDescriptor(dev: UsbDevice; typ, descriptor, index, len_: int16; buf: pointer to array of char; buf_len: int32): boolean
+
+  var
+    Message: array 8 of char
+    res: set
+begin
+  Message[0] := chr(typ) // Device to host
+  Message[1] := 6X
+  Message[2] := chr(index) // Index in low byte
+  Message[3] := chr(descriptor) // Descriptor type in high byte
+  Message[4] := 0X // Language ID
+  Message[5] := 0X
+  Message[6] := chr(len_) // Len
+  Message[7] := chr(sigc(shr(val(int32, len_), 8)))
+
+  res := OpSendControl(ConnectReq, dev, 128, @Message, buf, buf_len, 0, len_, 1000)
+
+  if (res = ResOK) & (val(int16, ord(buf[1])) # descriptor) then
+    res := ResInternal // EPROTO waere besser...
+  end
+
+  return res = ResOK
+end GetDescriptor
+
+procedure ParseInterfaces(devconf: UsbDeviceConfiguration; buffer: pointer to array of char; idx: pointer to int16): boolean
+
+  var
+    n, e: int16
+begin
+  newgc(devconf.Interfaces, devconf.bNumInterfaces) // always > 0
+
+  for n := 0 to devconf.bNumInterfaces - 1 do
+
+    if idx^ >= devconf.wTotalLength then
+      Kernel.WriteString("Usb: ParseInterfaces: Out of interface data.")
+      Kernel.WriteLn()
+      return false
+    end
+
+    // Search the alternate interface 0
+
+    while (ord(buffer[idx^ + 1]) # DescriptorInterface) or (ord(buffer[idx^ + 3]) # 0) do
+      idx^ := idx^ + val(int16, ord(buffer[idx^]))
+      if idx^ >= devconf.wTotalLength then
+        Kernel.WriteString("Usb: ParseInterfaces: Interface not found.")
+        Kernel.WriteLn()
+        return false
+      end
+    end
+
+    if ord(buffer[idx^ + 3]) # 0 then
+      Kernel.WriteString("Usb: ParseInterfaces: Alternate Interface 0 not found.")
+      Kernel.WriteLn()
+      return false
+    end
+
+    newgc(devconf.Interfaces[n])
+
+    devconf.Interfaces[n].bInterfaceNumber := val(int16, ord(buffer[idx^ + 2]))
+    devconf.Interfaces[n].bAlternateSetting := val(int16, ord(buffer[idx^ + 3]))
+    devconf.Interfaces[n].bNumEndpoints := val(int16, ord(buffer[idx^ + 4]))
+    devconf.Interfaces[n].bInterfaceClass := val(int16, ord(buffer[idx^ + 5]))
+    devconf.Interfaces[n].bInterfaceSubClass := val(int16, ord(buffer[idx^ + 6]))
+    devconf.Interfaces[n].bInterfaceProtocol := val(int16, ord(buffer[idx^ + 7]))
+    devconf.Interfaces[n].iInterface := val(int16, ord(buffer[idx^ + 8]))
+
+    idx^ := idx^ + val(int16, ord(buffer[idx^]))
+
+    // Collect endpoints for interface 0
+
+    if devconf.Interfaces[n].bNumEndpoints > 0 then
+      newgc(devconf.Interfaces[n].Endpoints, devconf.Interfaces[n].bNumEndpoints)
+    end
+
+    for e := 0 to devconf.Interfaces[n].bNumEndpoints - 1 do
+
+      if idx^ >= devconf.wTotalLength then
+        Kernel.WriteString("Usb: ParseInterfaces: Not enough endpoint data.")
+        Kernel.WriteLn()
+        return false
+      end
+
+      while ord(buffer[idx^ + 1]) # DescriptorEndpoint do
+        idx^ := idx^ + val(int16, ord(buffer[idx^]))
+        if idx^ >= devconf.wTotalLength then
+          Kernel.WriteString("Usb: ParseInterfaces: Endpoint not found.")
+          Kernel.WriteLn()
+          return false
+        end
+      end
+
+      newgc(devconf.Interfaces[n].Endpoints[e])
+
+      devconf.Interfaces[n].Endpoints[e].bEndpointAddress := val(int16, ord(buffer[idx^ + 2]))
+      devconf.Interfaces[n].Endpoints[e].bmAttributes := bset(usig(val(int16, ord(buffer[idx^ + 3]))))
+      devconf.Interfaces[n].Endpoints[e].wMaxPacketSize := val(int16, ord(buffer[idx^ + 5])) * 256 + val(int16, ord(buffer[idx^ + 4]))
+      devconf.Interfaces[n].Endpoints[e].bInterval := val(int16, ord(buffer[idx^ + 6]))
+
+      idx^ := idx^ + val(int16, ord(buffer[idx^]))
+    end
+  end
+
+  return true
+end ParseInterfaces
+
+procedure ParseConfigurations(dev: UsbDevice): boolean
+
+  var
+    c: int16
+    buffer: array 2048 of char
+    idx: int16
+    res: boolean
+begin
+  newgc(dev.Configurations, dev.Descriptor.bNumConfigurations) // always > 0
+
+  for c := 0 to dev.Descriptor.bNumConfigurations - 1 do
+
+    newgc(dev.Configurations[c])
+
+    // Message um erste 8 byte der c-ten Konfiguration lesen
+
+    res := GetDescriptor(dev, 128, DescriptorConfiguration, c, 8, @buffer, 2048)
+
+    if res # true then
+      Kernel.WriteString("Usb: Read first 8 bytes of configuration failed")
+      Kernel.WriteLn()
+      return false
+    end
+
+    if val(int16, ord(buffer[2])) + 256 * val(int16, ord(buffer[3])) > 2048 then
+      Kernel.WriteString("Usb: Configuration too big to fit in buffer!")
+      Kernel.WriteLn()
+      return false
+    end
+
+    res := GetDescriptor(dev, 128, DescriptorConfiguration, c, val(int16, ord(buffer[2])) + 256 * val(int16, ord(buffer[3])), @buffer, 2048)
+
+    if res # true then
+      Kernel.WriteString("Usb: Get configuration failed.")
+      Kernel.WriteLn()
+      return false
+    end
+
+    dev.Configurations[c].wTotalLength := val(int16, ord(buffer[2])) + 256 * val(int16, ord(buffer[3]))
+    dev.Configurations[c].bNumInterfaces := val(int16, ord(buffer[4]))
+    dev.Configurations[c].bConfigurationValue := val(int16, ord(buffer[5]))
+    dev.Configurations[c].iConfiguration := val(int16, ord(buffer[6]))
+    dev.Configurations[c].bmAttributes := bset(usig(val(int16, ord(buffer[7]))))
+    dev.Configurations[c].MaxPower := val(int16, ord(buffer[8]))
+
+    idx := val(int16, ord(buffer[0])) // idx points to first interface
+
+    res := ParseInterfaces(dev.Configurations[c], @buffer, @idx)
+
+    if res # true then
+      Kernel.WriteString("Usb: ParseInterfaces failed.")
+      Kernel.WriteLn()
+      return false
+    end
+  end
+
+  return true
+end ParseConfigurations
+
+procedure ParseDescriptors(dev: UsbDevice): boolean
+
+  var
+    buffer: array 2048 of char
+    res: boolean
+begin
+  // Message um Device-descriptor von Device zu lesen
+
+  res := GetDescriptor(dev, 128, DescriptorDevice, 0, 8, @buffer, 2048)
+
+  // we are only allowed to read 8 bytes until now - otherwise there could happen a babble error
+
+  if res # true then
+    Kernel.WriteString("Usb: Read first 8 bytes of descriptor failed.")
+    Kernel.WriteLn()
+    return false
+  end
+
+  dev.Descriptor.bMaxPacketSize0 := val(int16, ord(buffer[7]))
+
+  res := GetDescriptor(dev, 128, DescriptorDevice, 0, 18, @buffer, 2048)
+
+  if res # true then
+    Kernel.WriteString("Usb: Get descriptor failed.")
+    Kernel.WriteLn()
+    return false
+  end
+
+  dev.Descriptor.bcdUSB := val(int16, ord(buffer[3])) * 256 + val(int16, ord(buffer[2]))
+  dev.Descriptor.bDeviceClass := val(int16, ord(buffer[4]))
+  dev.Descriptor.bDeviceSubClass := val(int16, ord(buffer[5]))
+  dev.Descriptor.bDeviceProtocol := val(int16, ord(buffer[6]))
+  dev.Descriptor.bMaxPacketSize0 := val(int16, ord(buffer[7]))
+  dev.Descriptor.idVendor := val(int16, ord(buffer[9])) * 256 + val(int16, ord(buffer[8]))
+  dev.Descriptor.idProduct := val(int16, ord(buffer[11])) * 256 + val(int16, ord(buffer[10]))
+  dev.Descriptor.bcdDevice := val(int16, ord(buffer[13])) * 256 + val(int16, ord(buffer[12]))
+  dev.Descriptor.iManufacturer := val(int16, ord(buffer[14]))
+  dev.Descriptor.iProduct := val(int16, ord(buffer[15]))
+  dev.Descriptor.iSerialNumber := val(int16, ord(buffer[16]))
+  dev.Descriptor.bNumConfigurations := val(int16, ord(buffer[17]))
+
+  res := ParseConfigurations(dev)
+
+  return res
+end ParseDescriptors
+
+procedure FindNewDevice(hub: UsbDevice; port: int16): UsbDevice
+
+  var
+    res: boolean
+    adr: int16
+    dev: UsbDevice
+    status: set
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+
+  adr := FindFreeAddress(hub.Controller)
+
+  if adr = 0 then
+    return nil // Sorry, bus is full
+  end
+
+  newgc(dev)
+
+  dev.Controller := hub.Controller
+  dev.Address := 0 // default address
+  dev.LowSpeed := false
+  dev.HighSpeed := false
+  dev.Parent := hub
+  dev.Port := port
+
+  status := OpGetPortStatus(hub, port)
+
+  if status * PortStatusError # {} then
+    Kernel.WriteString("Usb: Cannot get port status")
+    Kernel.WriteLn()
+    return nil
+  end
+
+  if status * PortStatusLowSpeed # {} then
+    dev.LowSpeed := true
+  elsif status * PortStatusHighSpeed # {} then
+    dev.HighSpeed := true
+  end
+
+  newgc(dev.Descriptor)
+
+  dev.Descriptor.bMaxPacketSize0 := 8 // temp., until we have read the descriptor
+
+  // SetAddr adr
+
+  res := SetAddress(dev, adr)
+
+  if res # true then
+    FreeAddress(hub.Controller, adr)
+    Kernel.WriteString("Usb: Address Setup failed.")
+    Kernel.WriteLn()
+    return nil
+  end
+
+  MilliWait(20) // let the address settle
+
+  res := ParseDescriptors(dev)
+
+  if res # true then
+    FreeAddress(hub.Controller, adr)
+    Kernel.WriteString("Usb: Parsing failed.")
+    Kernel.WriteLn()
+    return nil
+  end
+
+  // Set Configuration
+
+  res := SetConfiguration(dev, 0)
+
+  if res # true then
+    FreeAddress(hub.Controller, adr)
+    Kernel.WriteString("Usb: Cannot set configuration")
+    Kernel.WriteLn()
+    return nil
+  end
+
+  return dev
+end FindNewDevice
+
+procedure ProbeDeviceChain(dev: UsbDevice)
+
+  var
+    n: int16
+    drv: UsbDriver
+begin
+  if dev.HubFlag then
+    for n := 0 to dev.Ports - 1 do
+      if dev.HubPortDevices[n] # nil then
+        ProbeDeviceChain(dev.HubPortDevices[n])
+      end
+    end
+
+  else
+    for n := 0 to dev.ActConfiguration.bNumInterfaces - 1 do
+      if dev.ActConfiguration.Interfaces[n].Driver = nil then
+        drv := UsbDriverList
+        while (drv # nil) & (dev.ActConfiguration.Interfaces[n].Driver = nil) do
+          drv.OpProbe(dev, n)
+          drv := drv.next
+        end
+      end
+    end
+  end
+end ProbeDeviceChain
+
+procedure ProbeDrivers()
+
+  var
+    con: UsbController
+begin
+  con := UsbControllerList
+  while con # nil do
+    ProbeDeviceChain(con.RootHub)
+    con := con.next
+  end
+end ProbeDrivers
+
+procedure InfoChain(hub: UsbDevice; spacer: int16)
+
+  var
+    j, n: int16
+    dev: UsbDevice
+    drv: UsbDriver
+    sp: int16
+begin
+  if ~hub.HubFlag then
+    halt(303)
+  end
+
+  for sp := 0 to spacer - 1 do
+    Kernel.WriteChar(" ")
+  end
+
+  if hub.Parent = hub then
+    Kernel.WriteString("Host Controller root-hub")
+  else
+    Kernel.WriteString("Hub at port ")
+    Kernel.WriteInt(hub.Port, 0)
+  end
+
+  Kernel.WriteString(" with ")
+  Kernel.WriteInt(hub.Ports, 0)
+  Kernel.WriteString(" ports.")
+  Kernel.WriteLn()
+
+  for j := 0 to hub.Ports - 1 do
+    dev := hub.HubPortDevices[j]
+    if dev # nil then
+      if dev.HubFlag then
+        InfoChain(dev, spacer + 2)
+      else
+        for sp := 0 to spacer + 2 do
+          Kernel.WriteChar(" ")
+        end
+        Kernel.WriteString("Device at port ")
+        Kernel.WriteInt(dev.Port, 0)
+        Kernel.WriteString(" Address: ")
+        Kernel.WriteInt(dev.Address, 0)
+        if dev.LowSpeed then
+          Kernel.WriteString(" [lowspeed]")
+        elsif dev.HighSpeed then
+          Kernel.WriteString(" [highspeed]")
+        else
+          Kernel.WriteString(" [fullspeed]")
+        end
+
+        Kernel.WriteString(" MaxPower: ")
+        Kernel.WriteInt(dev.ActConfiguration.MaxPower, 0)
+        Kernel.WriteString("mA")
+        Kernel.WriteLn()
+        for sp := 0 to spacer + 2 do
+          Kernel.WriteChar(" ")
+        end
+
+        Kernel.WriteString("Vendor: ") // printhex wants a longint
+        PrintHex(band(dev.Descriptor.idVendor, 65535))
+        Kernel.WriteString("H Product: ") // we must be sure that
+        PrintHex(band(dev.Descriptor.idProduct, 65535))
+        Kernel.WriteString("H Bcd: ") // that our integer doesnt get
+        PrintHex(band(dev.Descriptor.bcdDevice, 65535))
+        Kernel.WriteString(" Class: ") // sign extended
+        PrintHex(band(dev.Descriptor.bDeviceClass, 65535))
+        Kernel.WriteString("H SubClass: ")
+        PrintHex(band(dev.Descriptor.bDeviceSubClass, 65535))
+        Kernel.WriteChar("H")
+
+        for n := 0 to dev.ActConfiguration.bNumInterfaces - 1 do
+          Kernel.WriteLn()
+          for sp := 0 to spacer + 4 do
+            Kernel.WriteChar(" ")
+          end
+          Kernel.WriteString("Interface: [Class: ")
+          PrintHex(dev.ActConfiguration.Interfaces[n].bInterfaceClass)
+          Kernel.WriteString("H Subclass: ")
+          PrintHex(dev.ActConfiguration.Interfaces[n].bInterfaceSubClass)
+          Kernel.WriteString("H Protocol: ")
+          PrintHex(dev.ActConfiguration.Interfaces[n].bInterfaceProtocol)
+          Kernel.WriteString("H #Endpoints: ")
+          Kernel.WriteInt(dev.ActConfiguration.Interfaces[n].bNumEndpoints, 0)
+          Kernel.WriteString("]")
+          Kernel.WriteLn()
+          for sp := 0 to spacer + 4 do
+            Kernel.WriteChar(" ")
+          end
+          drv := dev.ActConfiguration.Interfaces[n].Driver
+          if drv # nil then
+            Kernel.WriteString("[")
+            Kernel.WriteString(@drv.DriverName)
+            Kernel.WriteString("]")
+          else
+            Kernel.WriteString("[no driver found for this interface]")
+          end
+        end
+      end
+    end
+  end
+end InfoChain
+
+// ========================================================================= *
+// Prints information about current usb tree into kernel.log. (Handy for debugging)        *
+// ========================================================================= *
+
+procedure Info*()
+
+  var
+    con: UsbController
+    dev: UsbDevice
+begin
+  Kernel.WriteString("Usb tree:")
+  Kernel.WriteLn()
+  con := UsbControllerList
+  while con # nil do
+    dev := con.RootHub
+    if dev # nil then
+      InfoChain(dev, 0)
+    end
+    con := con.next
+  end
+end Info
+
+type CMD_ = procedure()
+
+procedure cmd_*(i: int32; name: ^array 32 of char): CMD_
+begin
+  if i = 0 then if name # nil then name^ := "Connect" end return Connect end
+  if i = 1 then if name # nil then name^ := "Info" end return Info end
+  return nil
+end cmd_
+
+begin
+  Modules.Register("Usb", cmd_)
+  newgc(ConnectReq)
+  UsbControllerList := nil
+  UsbDriverList := nil
+end Usb.

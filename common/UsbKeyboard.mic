@@ -1,0 +1,865 @@
+(* ETH Oberon, Copyright 1990-2003 Computer Systems Institute, ETH Zurich, CH-8092 Zurich.
+Refer to the license.txt file provided with this distribution. *)
+
+(*
+Native Oberon Usb keyboard support
+
+Reference: http://www.usb.org
+
+30.09.2000 cp first release
+18.10.2000 cp fix size of interrupt endpoint and add warning message if keyboard fails
+2026 me@rochus-keller.ch: replaced i386 inline assembly tables with plain arrays
+*)
+
+module UsbKeyboard [level=5]
+
+import Usb, Kernel, Files, Input, Modules
+
+// portable *
+
+const
+  VersionString = "Usb Keyboarddriver 1.0"
+
+type
+  AnyPtr = pointer to byte // helper type for Oberon addresses and SYSTEM.PTR
+  BytesPtr = pointer to array of byte // helper type for VAR ARRAY OF SYSTEM.BYTE parameters
+  CharPtr = pointer to char // helper type for a variable reinterpreted by SYSTEM.VAL
+
+  Keyboard = pointer to KeyboardDesc
+
+  KeyboardDesc = record
+    Device: Usb.UsbDevice
+    InterfaceNum: int16
+    IntReq, ControlReq: Usb.UsbTReq
+    Message: array 64 of char
+    Pressed: array 6 of char
+    DeadKey: int8
+    NumKeyVal: int16
+    Flags: set
+    next: Keyboard
+  end
+
+const
+  ScrollLock = 0
+  NumLock = 1
+  CapsLock = 2
+  LAlt = 3i1
+  RAlt = 4i1
+  LCtrl = 5i1
+  RCtrl = 6i1
+  LShift = 7i1
+  RShift = 8i1
+  GreyEsc = 9
+  DeadKey = 0
+
+var
+  KeyboardDriver: Usb.UsbDriver
+  KeyboardList: Keyboard
+
+  KeyboardFileTable: pointer to array of char
+  KeyboardTable: AnyPtr
+
+  EscNeutralise: boolean
+
+  KeyboardBuffer: array 256 of char
+  KeyboardModBuffer: array 256 of set
+  KeyboardFirstEntry, KeyboardLastEntry: int16
+
+  // USB HID scancode to AT scancode translation table
+  // Replaces i386 inline assembly UsbScanTab procedure
+  UsbScanTabData: array 256 of char
+
+  // US keyboard translation table
+  // Replaces i386 inline assembly TableUS procedure
+  TableUSData: array 1024 of char
+  TableUSLen: int32
+
+(* Translation table format:
+
+table = { scancode unshifted-code shifted-code flags }  0FFX .
+scancode = <scancode byte from keyboard, bit 7 set for "grey" extended keys>
+unshifted-code = <CHAR produced by this scancode, without shift>
+shifted-code = <CHAR produced by this scancode, with shift>
+flags = <bit-mapped flag byte indicating special behaviour>
+
+flag bit function
+0 01 DeadKey: Set dead key flag according to translated key code (1-7)
+1 02 NumLock: if set, the state of NumLock will reverse the action of shift (for num keypad)
+2 04 CapsLock: if set, the state of CapsLock will reverse the action of shift (for alpha keys)
+3 08 LAlt:  \ the state of these two flags in the table and the current state of the two...
+4 10 RAlt: / ...Alt keys must match exactly, otherwise the search is continued.
+5 20 \
+6 40  >  dead key number (0-7), must match current dead key flag
+7 80 /
+
+The table is scanned sequentially (speed not critical).  Ctrl-Break, Ctrl-F10 and Ctrl-Alt-Del
+are always defined and are not in the table.   The control keys are also always defined. *)
+
+procedure InitUsbScanTab()
+  var
+    i: int32
+begin
+  for i := 0 to 255 do
+    UsbScanTabData[i] := 0X
+  end
+  // USB HID usage ID to AT set 1 scancode mapping
+  // Row 0: 00-0F
+  UsbScanTabData[4] := 1EX // a
+  UsbScanTabData[5] := "0" // b
+  UsbScanTabData[6] := "." // c
+  UsbScanTabData[7] := " " // d
+  UsbScanTabData[8] := 12X // e
+  UsbScanTabData[9] := "!" // f
+  UsbScanTabData[10] := 22X // g
+  UsbScanTabData[11] := "#" // h
+  UsbScanTabData[12] := 17X // i
+  UsbScanTabData[13] := "$" // j
+  UsbScanTabData[14] := "%" // k
+  UsbScanTabData[15] := "&" // l
+  // Row 1: 10-1F
+  UsbScanTabData[16] := "2" // m
+  UsbScanTabData[17] := "1" // n
+  UsbScanTabData[18] := 18X // o
+  UsbScanTabData[19] := 19X // p
+  UsbScanTabData[20] := 10X // q
+  UsbScanTabData[21] := 13X // r
+  UsbScanTabData[22] := 1FX // s
+  UsbScanTabData[23] := 14X // t
+  UsbScanTabData[24] := 16X // u
+  UsbScanTabData[25] := "/" // v
+  UsbScanTabData[26] := 11X // w
+  UsbScanTabData[27] := "-" // x
+  UsbScanTabData[28] := 15X // y
+  UsbScanTabData[29] := "," // z
+  UsbScanTabData[30] := 2X // 1
+  UsbScanTabData[31] := 3X // 2
+  // Row 2: 20-2F
+  UsbScanTabData[32] := 4X // 3
+  UsbScanTabData[33] := 5X // 4
+  UsbScanTabData[34] := 6X // 5
+  UsbScanTabData[35] := 7X // 6
+  UsbScanTabData[36] := 8X // 7
+  UsbScanTabData[37] := 9X // 8
+  UsbScanTabData[38] := 0AX // 9
+  UsbScanTabData[39] := 0BX // 0
+  UsbScanTabData[40] := 1CX // Enter
+  UsbScanTabData[41] := 1X // Esc
+  UsbScanTabData[42] := 0EX // Backspace
+  UsbScanTabData[43] := 0FX // Tab
+  UsbScanTabData[44] := "9" // Space
+  UsbScanTabData[45] := 0CX // -
+  UsbScanTabData[46] := 0DX // =
+  UsbScanTabData[47] := 1AX // [
+  // Row 3: 30-3F
+  UsbScanTabData[48] := 1BX // ]
+  UsbScanTabData[49] := "+" // \
+  UsbScanTabData[50] := "+" // non-US #
+  UsbScanTabData[51] := "'" // ;
+  UsbScanTabData[52] := "(" // '
+  UsbScanTabData[53] := ")" // `
+  UsbScanTabData[54] := "3" // ,
+  UsbScanTabData[55] := "4" // .
+  UsbScanTabData[56] := "5" // /
+  UsbScanTabData[57] := ":" // CapsLock
+  UsbScanTabData[58] := ";" // F1
+  UsbScanTabData[59] := "<" // F2
+  UsbScanTabData[60] := "=" // F3
+  UsbScanTabData[61] := ">" // F4
+  UsbScanTabData[62] := "?" // F5
+  UsbScanTabData[63] := "@" // F6
+  // Row 4: 40-4F
+  UsbScanTabData[64] := "A" // F7
+  UsbScanTabData[65] := "B" // F8
+  UsbScanTabData[66] := "C" // F9
+  UsbScanTabData[67] := "D" // F10
+  UsbScanTabData[68] := "W" // F11
+  UsbScanTabData[69] := "X" // F12
+  UsbScanTabData[70] := "c" // PrintScreen
+  UsbScanTabData[71] := "F" // ScrollLock
+  UsbScanTabData[72] := "w" // Pause
+  UsbScanTabData[73] := 0D2X // Insert
+  UsbScanTabData[74] := 0C7X // Home
+  UsbScanTabData[75] := 0C9X // PageUp
+  UsbScanTabData[76] := 0D3X // Delete
+  UsbScanTabData[77] := 0CFX // End
+  UsbScanTabData[78] := 0D1X // PageDown
+  UsbScanTabData[79] := 0CDX // Right
+  // Row 5: 50-5F
+  UsbScanTabData[80] := 0CBX // Left
+  UsbScanTabData[81] := 0D0X // Down
+  UsbScanTabData[82] := 0C8X // Up
+  UsbScanTabData[83] := "E" // NumLock
+  UsbScanTabData[84] := 0B5X // KP /
+  UsbScanTabData[85] := "7" // KP *
+  UsbScanTabData[86] := "J" // KP -
+  UsbScanTabData[87] := "N" // KP +
+  UsbScanTabData[88] := 9CX // KP Enter
+  UsbScanTabData[89] := "O" // KP 1
+  UsbScanTabData[90] := "P" // KP 2
+  UsbScanTabData[91] := "Q" // KP 3
+  UsbScanTabData[92] := "K" // KP 4
+  UsbScanTabData[93] := "L" // KP 5
+  UsbScanTabData[94] := "M" // KP 6
+  UsbScanTabData[95] := "G" // KP 7
+  // Row 6: 60-6F
+  UsbScanTabData[96] := "H" // KP 8
+  UsbScanTabData[97] := "I" // KP 9
+  UsbScanTabData[98] := "R" // KP 0
+  UsbScanTabData[99] := "S" // KP .
+  UsbScanTabData[100] := "V" // non-US \
+  UsbScanTabData[101] := 7FX // App
+  UsbScanTabData[102] := "t" // Power
+  UsbScanTabData[103] := "u" // KP =
+  UsbScanTabData[104] := "U" // F13
+  UsbScanTabData[105] := "Y" // F14
+  UsbScanTabData[106] := "Z" // F15
+  UsbScanTabData[107] := "[" // F16
+  UsbScanTabData[108] := "\" // F17
+  UsbScanTabData[109] := "]" // F18
+  UsbScanTabData[110] := "^" // F19
+  UsbScanTabData[111] := "_" // F20
+  // Row 7: 70-7F
+  UsbScanTabData[112] := "x" // F21
+  UsbScanTabData[113] := "y" // F22
+  UsbScanTabData[114] := "z" // F23
+  UsbScanTabData[115] := "{" // F24
+  UsbScanTabData[116] := 86X // Execute
+  UsbScanTabData[117] := 8AX // Help
+  UsbScanTabData[118] := 82X // Menu
+  UsbScanTabData[119] := 84X // Select
+  UsbScanTabData[120] := 80X // Stop
+  UsbScanTabData[121] := 81X // Again
+  UsbScanTabData[122] := 83X // Undo
+  UsbScanTabData[123] := 89X // Cut
+  UsbScanTabData[124] := 85X // Copy
+  UsbScanTabData[125] := 87X // Paste
+  UsbScanTabData[126] := 88X // Find
+  UsbScanTabData[127] := "q" // Mute
+  // Row 8-9: 80-9F (mostly 0, some at end)
+  UsbScanTabData[128i2] := "s" // VolumeUp
+  UsbScanTabData[129i2] := "r" // VolumeDown
+  UsbScanTabData[135i2] := "|" // International 1 (Ro)
+  // Row E: E0-EF modifier keys
+  UsbScanTabData[224i2] := 1DX // LCtrl
+  UsbScanTabData[225i2] := "*" // LShift
+  UsbScanTabData[226i2] := "8" // LAlt
+  UsbScanTabData[227i2] := "}" // LGui
+  UsbScanTabData[228i2] := "a" // RCtrl
+  UsbScanTabData[229i2] := "6" // RShift
+  UsbScanTabData[230i2] := "d" // RAlt
+  UsbScanTabData[231i2] := "~" // RGui
+  UsbScanTabData[232i2] := 0A4X // Media Play/Pause
+  UsbScanTabData[233i2] := 0A6X // Media Stop/Eject
+  UsbScanTabData[234i2] := 0A5X // Media Prev
+  UsbScanTabData[235i2] := 0A3X // Media Next
+  UsbScanTabData[236i2] := 0A1X // Media Eject
+  UsbScanTabData[237i2] := "s" // Volume Up
+  UsbScanTabData[238i2] := "r" // Volume Down
+  UsbScanTabData[239i2] := "q" // Mute
+  UsbScanTabData[240i2] := 96X // WWW
+  UsbScanTabData[241i2] := 9EX // Back
+  UsbScanTabData[242i2] := 9FX // Forward
+  UsbScanTabData[243i2] := 80X // Stop
+  UsbScanTabData[244i2] := 88X // Find/Search
+  UsbScanTabData[245i2] := 0B1X // ScrollUp
+  UsbScanTabData[246i2] := 0B2X // ScrollDown
+  UsbScanTabData[247i2] := 0B0X // Edit
+  UsbScanTabData[248i2] := 8EX // Sleep
+  UsbScanTabData[249i2] := 98X // Coffee/Lock
+  UsbScanTabData[250i2] := 0ADX // Refresh
+  UsbScanTabData[251i2] := 8CX // Calc
+end InitUsbScanTab
+
+procedure InitTableUS()
+  var
+    i: int32
+
+  procedure E(sc: int32; unsh, sh: char; fl: int32; i: pointer to int32)
+  begin
+    if i^ < 1020 then
+      TableUSData[i^] := chr(sc)
+      inc(i^)
+      TableUSData[i^] := unsh
+      inc(i^)
+      TableUSData[i^] := sh
+      inc(i^)
+      TableUSData[i^] := chr(fl)
+      inc(i^)
+    end
+  end E
+begin
+  i := 0
+  // alphabet - CapsLock flag = 4
+  E(30, "a", "A", 4, @i)
+  E(48, "b", "B", 4, @i)
+  E(46, "c", "C", 4, @i)
+  E(32, "d", "D", 4, @i)
+  E(18, "e", "E", 4, @i)
+  E(33, "f", "F", 4, @i)
+  E(34, "g", "G", 4, @i)
+  E(35, "h", "H", 4, @i)
+  E(23, "i", "I", 4, @i)
+  E(36, "j", "J", 4, @i)
+  E(37, "k", "K", 4, @i)
+  E(38, "l", "L", 4, @i)
+  E(50, "m", "M", 4, @i)
+  E(49, "n", "N", 4, @i)
+  E(24, "o", "O", 4, @i)
+  E(25, "p", "P", 4, @i)
+  E(16, "q", "Q", 4, @i)
+  E(19, "r", "R", 4, @i)
+  E(31, "s", "S", 4, @i)
+  E(20, "t", "T", 4, @i)
+  E(22, "u", "U", 4, @i)
+  E(47, "v", "V", 4, @i)
+  E(17, "w", "W", 4, @i)
+  E(45, "x", "X", 4, @i)
+  E(21, "y", "Y", 4, @i)
+  E(44, "z", "Z", 4, @i)
+  // numbers at top
+  E(11, "0", ")", 0, @i)
+  E(2, "1", "!", 0, @i)
+  E(3, "2", "@", 0, @i)
+  E(4, "3", "#", 0, @i)
+  E(5, "4", "$", 0, @i)
+  E(6, "5", "%", 0, @i)
+  E(7, "6", "^", 0, @i)
+  E(8, "7", "&", 0, @i)
+  E(9, "8", "*", 0, @i)
+  E(10, "9", "(", 0, @i)
+  // symbol keys
+  E(40, "'", 22X, 0, @i)
+  E(51, ",", "<", 0, @i)
+  E(12, "-", "_", 0, @i)
+  E(52, ".", ">", 0, @i)
+  E(53, "/", "?", 0, @i)
+  E(39, ";", ":", 0, @i)
+  E(13, "=", "+", 0, @i)
+  E(26, "[", "{", 0, @i)
+  E(43, "\", "|", 0, @i)
+  E(27, "]", "}", 0, @i)
+  E(41, "`", "~", 0, @i)
+  // control keys
+  E(14, 7FX, 7FX, 0, @i) // backspace
+  E(15, 9X, 9X, 0, @i) // tab
+  E(28, 0DX, 0DX, 0, @i) // enter
+  E(57, " ", " ", 0, @i) // space
+  E(1, 0FEX, 1BX, 0, @i) // esc
+  // keypad
+  E(79, 0A9X, "1", 2, @i) // end/1
+  E(80, 0C2X, "2", 2, @i) // down/2
+  E(81, 0A3X, "3", 2, @i) // pgdn/3
+  E(75, 0C4X, "4", 2, @i) // left/4
+  E(76, 0FFX, "5", 2, @i) // center/5
+  E(77, 0C3X, "6", 2, @i) // right/6
+  E(71, 0A8X, "7", 2, @i) // home/7
+  E(72, 0C1X, "8", 2, @i) // up/8
+  E(73, 0A2X, "9", 2, @i) // pgup/9
+  E(82, 0A0X, "0", 2, @i) // insert/0
+  E(83, 0A1X, ".", 2, @i) // del/.
+  // gray keys
+  E(74, "-", "-", 0, @i) // gray -
+  E(78, "+", "+", 0, @i) // gray +
+  E(181, "/", "/", 0, @i) // gray /
+  E(55, "*", "*", 0, @i) // gray *
+  E(208, 0C2X, 0C2X, 0, @i) // gray down
+  E(203, 0C4X, 0C4X, 0, @i) // gray left
+  E(205, 0C3X, 0C3X, 0, @i) // gray right
+  E(200, 0C1X, 0C1X, 0, @i) // gray up
+  E(156, 0DX, 0DX, 0, @i) // gray enter
+  E(210, 0A0X, 0A0X, 0, @i) // gray ins
+  E(211, 0A1X, 0A1X, 0, @i) // gray del
+  E(201, 0A2X, 0A2X, 0, @i) // gray pgup
+  E(209, 0A3X, 0A3X, 0, @i) // gray pgdn
+  E(199, 0A8X, 0A8X, 0, @i) // gray home
+  E(207, 0A9X, 0A9X, 0, @i) // gray end
+  // function keys
+  E(59, 0A4X, 0FFX, 0, @i) // F1
+  E(60, 0A5X, 0FFX, 0, @i) // F2
+  E(61, 1BX, 0FFX, 0, @i) // F3
+  E(62, 0A7X, 0FFX, 0, @i) // F4
+  E(63, 0F5X, 0FFX, 0, @i) // F5
+  E(64, 0F6X, 0FFX, 0, @i) // F6
+  E(65, 0F7X, 0FFX, 0, @i) // F7
+  E(66, 0F8X, 0FFX, 0, @i) // F8
+  E(67, 0F9X, 0FFX, 0, @i) // F9
+  E(68, 0FAX, 0FFX, 0, @i) // F10
+  E(87, 0FBX, 0FFX, 0, @i) // F11
+  E(88, 0FCX, 0FFX, 0, @i) // F12
+  // terminator
+  TableUSData[i] := 0FFX
+  TableUSLen := i
+end InitTableUS
+
+procedure TableUS(): AnyPtr
+begin
+  return cast(AnyPtr, @TableUSData[0])
+end TableUS
+
+procedure UsbScanTab(): AnyPtr
+begin
+  return cast(AnyPtr, @UsbScanTabData[0])
+end UsbScanTab
+
+procedure LoadKeyboardTable(): AnyPtr
+  var
+    f: Files.File
+    r: Files.Rider
+    len_: int32
+    i: int16
+    k: array 32 of char
+begin
+  Kernel.GetConfig("EscCompat", @k, 32)
+  EscNeutralise := k # "0"
+
+  Kernel.GetConfig("Keyboard", @k, 32)
+  i := 0
+  while (k[i] # 0X) & (k[i] # ".") do
+    inc(i)
+  end
+
+  if k[i] = "." then
+    Kernel.WriteString("UsbKeyboard: Using table ")
+    Kernel.WriteString(@k)
+    f := Files.Old(@k)
+    if f # nil then
+      len_ := Files.Length(f)
+      if band(len_, 3) = 0 then
+        newgc(KeyboardFileTable, len_ + 1)
+        Files.Set(@r, f, 0)
+        Files.ReadBytes(@r, cast(BytesPtr, KeyboardFileTable), len_ + 1, len_)
+        if r.res = 0 then
+          Kernel.WriteLn()
+          KeyboardFileTable[len_] := 0FFX
+          return cast(AnyPtr, @KeyboardFileTable[0])
+        end
+      end
+    end
+
+    Kernel.WriteString(" (error, using default)")
+    Kernel.WriteLn()
+  end
+
+  return TableUS()
+end LoadKeyboardTable
+
+// Translate - Translate scan code "c" to key.
+
+procedure Translate(flags: set; c: char; KeyboardDeadKey: pointer to int8; KeyboardKeyVal: pointer to int16): int16
+
+  const
+    Alt = {LAlt,RAlt}
+    Ctrl = {LCtrl,RCtrl}
+    Shift = {LShift,RShift}
+  var
+    a: AnyPtr
+    s1: char
+    s: set
+    k: int16
+    dkn: int8
+begin
+  if (c = "F") & (flags * Ctrl # {}) then
+    return -2 // Ctrl-Break - break
+  end
+  if (c = "D") & (flags * Ctrl # {}) then
+    return 255 // Ctrl-F10 - exit
+  end
+  if (c = "S") & (flags * Ctrl # {}) & (flags * Alt # {}) then
+    return 255 // Ctrl-Alt-Del - exit
+  end
+  if GreyEsc in flags then
+    c := chr(val(int16, ord(c)) + 128)
+  end
+  a := KeyboardTable
+  loop
+    s1 := cast(CharPtr, a)^
+    if s1 = 0FFX then
+      // end of table, unmapped key
+      k := -1
+      KeyboardDeadKey^ := 0
+      exit
+    elsif s1 = c then
+      // found scan code in table
+      cast(CharPtr, @s)^ := cast(CharPtr, ptroff(a, 3))^ // flags from table
+      dkn := val(int8, val(int16, val(int32, ord(bset(shr(ord(s * {5..7}), 5))))))
+      s := s * {DeadKey,NumLock,CapsLock,LAlt,RAlt,LCtrl,RCtrl}
+      k := 0
+      if ((s * Alt = flags * Alt) or (NumLock in s)) & (dkn = KeyboardDeadKey^) then
+        // Alt & dead keys match exactly
+        if flags * Shift # {} then
+          s := s + {LShift} // check if shift pressed
+        end
+        // handle CapsLock
+        if (CapsLock in s) & (CapsLock in flags) then
+          s := s / {LShift}
+        end
+        // handle NumLock
+        if NumLock in s then
+          if flags * Alt # {} then
+            s := s + {LShift}
+          elsif NumLock in flags then
+            s := s / {LShift}
+          end
+        end
+
+        // get key code
+        if LShift in s then
+          cast(CharPtr, @k)^ := cast(CharPtr, ptroff(a, 2))^ // shifted value
+        else
+          cast(CharPtr, @k)^ := cast(CharPtr, ptroff(a, 1))^ // unshifted value
+        end
+
+        if (DeadKey in s) & (k <= 7) then
+          // dead key
+          KeyboardDeadKey^ := val(int8, k) // set new dead key state
+          k := -1
+        elsif k = 255 then
+          // unmapped key
+          k := -1 // reset dead key state
+          KeyboardDeadKey^ := 0
+        else
+          // mapped key
+          if flags * Ctrl # {} then
+            if (k >= 64) & (k <= 95) or (k >= 97) & (k <= 122) then
+              k := val(int16, val(int32, ord(bset(usig(k)) * {0..4}))) // control
+            elsif k = 13 then
+              // Ctrl-Enter
+              k := 10
+            end
+          end
+
+          if flags * Alt # {} then
+            // Alt-keypad
+            if (k >= val(int16, ord("0"))) & (k <= val(int16, ord("9"))) & (NumLock in s) then
+              // keypad num
+              if KeyboardKeyVal^ = -1 then
+                KeyboardKeyVal^ := k - val(int16, ord("0"))
+              else
+                KeyboardKeyVal^ := obmod(10 * KeyboardKeyVal^ + (k - val(int16, ord("0"))), 1000)
+              end
+
+              k := -1
+            end
+          end
+
+          KeyboardDeadKey^ := 0 // reset dead key state
+        end
+
+        exit
+      end
+    end
+
+    inc(a, 4)
+    // LOOP
+  end
+  return k
+end Translate
+
+procedure KeyboardInputPoller(ch: pointer to char; keys: pointer to set): boolean
+
+  var
+    ActionFlag: boolean
+    act: Keyboard
+    c: char
+    i, j, k: int16
+    oldflags: set
+    LEDBuffer: array 1 of char
+    IgnoreResult: boolean
+begin
+  keys^ := {}
+  act := KeyboardList
+
+  if act = nil then
+    return false // save some time
+  end
+
+  while act # nil do
+    if act.IntReq # nil then
+      Usb.OpProbeTrans(act.IntReq) // poll it
+      if act.IntReq.Status * Usb.ResInProgress = {} then
+        if (act.IntReq.Status * (Usb.ResOK + Usb.ResShortPacket) # {}) & (act.IntReq.BufferLen >= 8) then
+
+          oldflags := act.Flags
+          act.Flags := act.Flags * {NumLock,CapsLock}
+
+          c := act.Message[0]
+          if bset(val(uint32, ord(c))) * {0} # {} then
+            act.Flags := act.Flags + {LCtrl}
+          end
+          if bset(val(uint32, ord(c))) * {1} # {} then
+            act.Flags := act.Flags + {LShift}
+          end
+          if bset(val(uint32, ord(c))) * {2} # {} then
+            act.Flags := act.Flags + {LAlt}
+          end
+          // IF (SYSTEM.VAL(SET, c) * {3}) # {} THEN INCL(act.Flags, X) END; (* LGUI *) ???
+          if bset(val(uint32, ord(c))) * {4} # {} then
+            act.Flags := act.Flags + {RCtrl}
+          end
+          if bset(val(uint32, ord(c))) * {5} # {} then
+            act.Flags := act.Flags + {RShift}
+          end
+          if bset(val(uint32, ord(c))) * {6} # {} then
+            act.Flags := act.Flags + {RAlt}
+          end
+          // IF (SYSTEM.VAL(SET, c) * {7}) # {} THEN INCL(act.Flags, 5) END; (* RGUI *) ???
+
+          ActionFlag := false
+          for i := 2 to 7 do
+            c := act.Message[i]
+            c := cast(CharPtr, ptroff(UsbScanTab(), val(int16, ord(c))))^
+            if (val(int32, ord(c)) = 3AH) or (val(int32, ord(c)) = 45H) then
+              for j := 0 to 5 do
+                if act.Pressed[j] = c then
+                  c := 0X
+                end
+              end
+              if val(int32, ord(c)) = 3AH then
+                act.Flags := act.Flags / {CapsLock}
+                ActionFlag := true
+              elsif val(int32, ord(c)) = 45H then
+                act.Flags := act.Flags / {NumLock}
+                ActionFlag := true
+              end
+            end
+          end
+
+          if ActionFlag then
+            LEDBuffer[0] := 0X
+            if CapsLock in act.Flags then
+              LEDBuffer[0] := chr(val(int16, ord(LEDBuffer[0])) + 2)
+            end
+            if NumLock in act.Flags then
+              LEDBuffer[0] := chr(val(int16, ord(LEDBuffer[0])) + 1)
+            end
+            IgnoreResult := Usb.SetReport(act.ControlReq, act.Device, act.InterfaceNum, Usb.ReportTypeOutput, 0, @LEDBuffer, 1, 0, 1)
+          end
+
+          if ({LAlt,RAlt} * oldflags # {}) & ({LAlt,RAlt} * act.Flags = {}) & (act.NumKeyVal > 0) & (act.NumKeyVal < 255) then
+
+            if band(KeyboardLastEntry + 1, 255) # KeyboardFirstEntry then
+              KeyboardModBuffer[KeyboardLastEntry] := act.Flags
+              KeyboardBuffer[KeyboardLastEntry] := chr(act.NumKeyVal)
+              KeyboardLastEntry := band(KeyboardLastEntry + 1, 255)
+            end
+
+            act.NumKeyVal := -1
+          end
+
+          for i := 2 to 7 do
+            c := act.Message[i]
+            if ord(c) > 1 then
+              for j := 0 to 5 do
+                if act.Pressed[j] = c then
+                  c := 0X
+                end
+              end
+              if val(int32, ord(c)) # 0H then
+                c := cast(CharPtr, ptroff(UsbScanTab(), val(int16, ord(c))))^
+                if (val(int32, ord(c)) # 3AH) & (val(int32, ord(c)) # 45H) then
+                  k := Translate(act.Flags, c, @act.DeadKey, @act.NumKeyVal)
+                  if k = 254 then
+                    // map Esc to Neutralise or Esc
+                    if EscNeutralise then
+                      k := 165
+                    else
+                      k := 27
+                    end
+                  end
+
+                  if k > 0 then
+                    if band(KeyboardLastEntry + 1, 255) # KeyboardFirstEntry then
+                      KeyboardModBuffer[KeyboardLastEntry] := act.Flags
+                      KeyboardBuffer[KeyboardLastEntry] := chr(k)
+                      KeyboardLastEntry := band(KeyboardLastEntry + 1, 255)
+                    end
+                  end
+                end
+              end
+            end
+          end
+
+          for i := 0 to 5 do
+            act.Pressed[i] := act.Message[i + 2]
+          end
+
+          keys^ := keys^ + act.Flags // if no yes was pressed, then return sum of all modifier keys of all keyboards...
+
+          Usb.OpRestartInterrupt(act.IntReq)
+
+        else
+          Kernel.WriteString("Usb Keyboard error. Disabling polling for this keyboard.")
+          Kernel.WriteLn()
+          Usb.OpDeleteTrans(act.IntReq)
+          act.IntReq := nil
+        end
+      end
+    end
+
+    act := act.next
+  end
+
+  if KeyboardFirstEntry # KeyboardLastEntry then
+    ch^ := KeyboardBuffer[KeyboardFirstEntry]
+    keys^ := KeyboardModBuffer[KeyboardFirstEntry]
+    KeyboardFirstEntry := band(KeyboardFirstEntry + 1, 255)
+    return true
+  end
+
+  return false
+end KeyboardInputPoller
+
+procedure KeyboardProbe(dev: Usb.UsbDevice; intfc: int16)
+
+  var
+    if_: Usb.UsbDeviceInterface
+    k: Keyboard
+    i: int16
+begin
+  if_ := dev.ActConfiguration.Interfaces[intfc]
+
+  if if_.bInterfaceClass # 3 then
+    return
+  end
+  if if_.bInterfaceSubClass # 1 then
+    return
+  end
+  if if_.bInterfaceProtocol # 1 then
+    return
+  end
+  if if_.bNumEndpoints # 1 then
+    return
+  end
+
+  Kernel.WriteString("Usb Keyboard found.")
+  Kernel.WriteLn()
+
+  if_.Driver := KeyboardDriver
+
+  newgc(k)
+  newgc(k.IntReq)
+  newgc(k.ControlReq)
+
+  k.Device := dev
+  k.InterfaceNum := intfc
+  k.next := KeyboardList
+  for i := 0 to 5 do
+    k.Pressed[i] := 0X
+  end
+  k.DeadKey := 0
+  k.NumKeyVal := -1
+  k.Flags := {}
+
+  if Usb.SetProtocol(k.ControlReq, dev, intfc, 0) = false then
+    if_.Driver := nil
+    Kernel.WriteString("Error. Cannot set keyboard into boot protocol mode.")
+    Kernel.WriteLn()
+    return
+  end
+
+  if Usb.SetIdle(k.ControlReq, dev, intfc) = false then
+    if_.Driver := nil
+    Kernel.WriteString("Error. Cannot set idle the keyboard.")
+    Kernel.WriteLn()
+    return
+  end
+
+  // Start the interrupt transaction
+
+  k.IntReq.Device := dev
+  k.IntReq.Endpoint := val(int16, val(int32, ord(bset(usig(if_.Endpoints[0].bEndpointAddress)) * {0,1,2,3,7})))
+  k.IntReq.Typ := Usb.TransferInterrupt
+  k.IntReq.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: k.IntReq.Buffer := SYSTEM.ADR(k.Message[0]); *) := cast(AnyPtr, @k.Message[0])
+  k.IntReq.BufferLen := dev.MaxPacketSizeIn[band(k.IntReq.Endpoint, 15)]
+  k.IntReq.Timeout := 0
+  k.IntReq.IRQInterval := if_.Endpoints[0].bInterval
+  Usb.OpTransReq(k.IntReq)
+
+  // Add this keyboard to the polling list
+
+  KeyboardList := k
+end KeyboardProbe
+
+procedure KeyboardDisconnect(dev: Usb.UsbDevice)
+
+  var
+    tmp, last: Keyboard
+begin
+  Kernel.WriteString("Usb Keyboard disconnecting.")
+  Kernel.WriteLn()
+
+  tmp := KeyboardList
+  last := nil
+
+  while tmp # nil do
+    if tmp.Device = dev then
+      if tmp.IntReq # nil then
+        Usb.OpDeleteTrans(tmp.IntReq)
+      end
+      if last = nil then
+        KeyboardList := tmp.next
+      else
+        last.next := tmp.next
+      end
+      tmp := tmp.next
+    else
+      last := tmp
+      tmp := tmp.next
+    end
+  end
+end KeyboardDisconnect
+
+procedure Init*()
+begin
+end Init
+
+// dummy
+
+procedure Cleanup()
+
+  var
+    act: Keyboard
+begin
+  act := KeyboardList
+  while act # nil do
+    if act.IntReq # nil then
+      Usb.OpDeleteTrans(act.IntReq)
+      act.IntReq := nil
+    end
+    act := act.next
+  end
+
+  Input.RemoveKeyboard(KeyboardInputPoller)
+  Usb.RemoveDriver(KeyboardDriver)
+end Cleanup
+
+type CMD_ = procedure()
+
+procedure cmd_*(i: int32; name: ^array 32 of char): CMD_
+begin
+  if i = 0 then if name # nil then name^ := "Init" end return Init end
+  return nil
+end cmd_
+
+begin
+  Modules.Register("UsbKeyboard", cmd_)
+  KeyboardList := nil
+
+  KeyboardFirstEntry := 0
+  KeyboardLastEntry := 0
+
+  InitUsbScanTab()
+  InitTableUS()
+
+  KeyboardTable := LoadKeyboardTable()
+
+  newgc(KeyboardDriver)
+  copy(@KeyboardDriver.DriverName, VersionString, 32)
+  KeyboardDriver.OpProbe := KeyboardProbe
+  KeyboardDriver.OpDisconnect := KeyboardDisconnect
+  Usb.RegisterDriver(KeyboardDriver)
+
+  Input.AddKeyboard(KeyboardInputPoller)
+
+  Kernel.InstallTermHandler(Cleanup)
+end UsbKeyboard.

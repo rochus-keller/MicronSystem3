@@ -69,8 +69,33 @@ EMMCDisks: SD0 registered
 OFSDiskVolumes: SD0#0
 Micron Oberon System 3, terminate with Ctrl-A then X
 ```
-Common modules were transpiled from [Oberon System 3](https://github.com/rochus-keller/oberonsystem3native/)
+ARMv7 modules were transpiled from [Oberon System 3](https://github.com/rochus-keller/oberonsystem3native/)
 with [o2m](https://github.com/rochus-keller/activeoberon/) and manually adapted.
 
+### Status on Dec. 2, 2026
+
+ARMv7 outer core works; display uses the linear frame buffer which the Kernel gets from VideoCore.
+The USB driver is the one from oberonsystem3native, migrated 1:1.
+The console shows the following output when the rootfs files from the oberonsystem3native repository are used: 
+
+```
+entry point of ./build/image.elf at 000ABE04, image end 000DD000
+EMMCDisks: SDHCI version 2
+EMMCDisks: SDSC card detected
+EMMCDisks: card initialized OK
+EMMCDisks: no AOS partition found, using whole disk
+EMMCDisks: SD0 registered
+OFSDiskVolumes: SD0#0
+OFSAosFiles: Scanning SD0#0... marking...   417 files
+DisplayLinear: 1024x768x32 at 3C100000
+UsbDriver: Qemu mode, async interrupt handling enabled
+Usb: Hub with 8 ports detected.
+Usb Keyboard found.
+Usb Mouse found.
+Micron Oberon System 3
+```
+
+The screen output looks the same as the RV32 outer screen above, besides the System.Log text,
+and the USB modules no longer missing.
 
 

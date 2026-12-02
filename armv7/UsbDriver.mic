@@ -1,0 +1,1598 @@
+module UsbDriver [level=5]
+
+import Usb, Kernel, SYS, Modules
+(*
+Native Oberon ARM DWC2 (DesignWare USB 2.0 OTG) host controller support
+for Raspberry Pi 2/3 and Zero 2 (BCM2835/BCM2836/BCM2837).
+
+Replaces UsbUhci.Mod (Intel UHCI) with the Synopsys DesignWare USB 2.0
+OTG controller found on BCM283x SoCs.  Uses memory-mapped registers
+instead of PCI I/O ports.
+The following code is a synthesis from these sources:
+Synopsys DesignWare Cores USB 2.0 OTG Databook
+USPi bare-metal driver by R. Stange https://github.com/rsta2/uspi
+https://github.com/Chadderz121/csud
+https://github.com/torvalds/linux/tree/master/drivers/usb/dwc2
+https://github.com/ultibohub/Core file dwcotg.pas
+
+(c) 2026 Rochus Keller <mailto:me@rochus-keller.ch>
+
+GNU General Public License Usage
+This file may be used under the terms of the GNU General Public
+License (GPL) versions 2.0 or 3.0 as published by the Free Software
+Foundation and appearing in the file LICENSE.GPL included in
+the packaging of this file. Please review the following information
+to ensure GNU General Public Licensing requirements will be met:
+http://www.fsf.org/licensing/licenses/info/GPLv2.html and
+http://www.gnu.org/copyleft/gpl.html.
+*)
+
+// migrated 1:1 from OberonSystem3Native
+
+const
+  MaxControllers = 1 // RPi has only one USB controller
+  NumChannels = 8 // DWC2 on BCM2835 has 8 host channels
+  MaxTransferSize = 4096 // Max size for a single bounce buffer transfer
+
+  // BCM2835 DWC2 USB controller base address (RPi 2/3 peripheral space)
+  USBBase = 1066926080
+
+  // ARM system timer counter (low 32 bits)
+  SysTimerCLO = 1056976900
+
+  // Core Global Registers (offsets from USBBase)
+  rGOTGCTL = 0
+  rGOTGINT = 4
+  rGAHBCFG = 8
+  rGUSBCFG = 12
+  rGRSTCTL = 16
+  rGINTSTS = 20
+  rGINTMSK = 24
+  rGRXFSIZ = 36
+  rGNPTXFSIZ = 40
+  rGNPTXSTS = 44
+  rGVENDORID = 64
+  rGHWCFG2 = 72
+  rGHWCFG3 = 76
+  rGHPTXFSIZ = 256
+
+  // rGAHBCFG bits
+  bAhbGlblIntrEn = 0
+  bAhbDmaEn = 5
+  bAhbWaitAxi = 4
+
+  // rGUSBCFG bits
+  bUsbPhyIf = 3
+  bUsbUlpiSel = 4
+  bUsbSrp = 8
+  bUsbHnp = 9
+  bUsbUlpiFsls = 17
+  bUsbUlpiClk = 19
+  bUsbUlpiVbus = 20
+  bUsbTermSel = 22
+  bUsbForceHost = 29
+
+  // rGRSTCTL bits
+  bRstCsftrst = 0
+  bRstRxfflsh = 4
+  bRstTxfflsh = 5
+  rstTxfnumShift = 6
+  bRstAhbidle = 31
+
+  // Host Registers (offsets from USBBase)
+  rHCFG = 1024
+  rHFIR = 1028
+  rHFNUM = 1032
+  rHPTXSTS = 1040
+  rHAINT = 1044
+  rHAINTMSK = 1048
+  rHPRT = 1088
+
+  // rHPRT bits
+  bPrtConn = 0
+  bPrtConnDet = 1
+  bPrtEna = 2
+  bPrtEnaChg = 3
+  bPrtOca = 4
+  bPrtOcaChg = 5
+  bPrtRes = 6
+  bPrtSusp = 7
+  bPrtRst = 8
+  bPrtPwr = 12
+  prtSpdShift = 17
+  spdHigh = 0
+  spdFull = 1
+  spdLow = 2
+
+  // Host Channel Registers
+  rHCCHAR0 = 1280
+  rHCSPLT0 = 1284
+  rHCINT0 = 1288
+  rHCINTMSK0 = 1292
+  rHCTSIZ0 = 1296
+  rHCDMA0 = 1300
+  chanStep = 32
+
+  // HCCHAR bits
+  charEpnumShift = 11
+  bCharEpdirIn = 15
+  bCharLsdev = 17
+  charEptypeShift = 18
+  eptControl = 0
+  eptIso = 1
+  eptBulk = 2
+  eptInterrupt = 3
+  charMcShift = 20
+  charDevaddrShift = 22
+  bCharChdis = 30
+  bCharChen = 31
+
+  // HCTSIZ bits
+  tsizXfersizeMask = 524287
+  tsizPktcntShift = 19
+  tsizPidShift = 29
+  pidData0 = 0
+  pidData2 = 1
+  pidData1 = 2
+  pidSetup = 3
+
+  // HCINT bits
+  bHcXfercomp = 0
+  bHcChhltd = 1
+  bHcAhberr = 2
+  bHcStall = 3
+  bHcNak = 4
+  bHcAck = 5
+  bHcNyet = 6
+  bHcXacterr = 7
+  bHcBblerr = 8
+  bHcDatatglerr = 10
+
+  // VideoCore Mailbox for USB power control
+  mboxBase = 1057011840i4 // 3F00B880H, the type is explicit because micc rejects a folded constant sum of a narrower type, see STATUS.md
+  mboxStatusOfs = 24
+  mboxWriteOfs = 32
+  mboxReadOfs = 0
+  mboxFull = val(int32, 2147483648)
+  mboxEmpty = 1073741824
+  mboxChanProp = 8
+  tagSetPower = 163841
+  tagEnd = 0
+  deviceUSB = 3
+
+type
+  AnyPtr = pointer to byte // helper type for Oberon addresses and SYSTEM.PTR
+  CharPtr = pointer to char // helper type for a variable reinterpreted by SYSTEM.VAL
+
+  Dwc2Controller = pointer to Dwc2ControllerDesc
+
+  // speed of device on root port
+  // one bit per channel
+
+  Dwc2ConSpec = pointer to Dwc2ConSpecDesc
+
+  Dwc2ControllerDesc = object (Usb.UsbControllerDesc)
+    idx, portCount, portSpeed: int16
+
+    chanAllocated: set
+    TReqList: Usb.UsbTReq
+  end
+
+  Dwc2ConSpecDesc = object (Usb.UsbConSpecDataDesc)
+
+    chan: int16 // allocated channel number, or -1
+    nextPoll: int32 // next poll time in microseconds, for async interrupt scheduling
+  end
+
+var
+  FirstController: Dwc2Controller
+  ControllerCount: int16
+
+  (* When set (via the "Qemu=1" boot config variable), interrupt endpoints
+  use the original fully asynchronous DWC2 handling *)
+  qemuMode: boolean
+
+  mbufRaw: array 128 of char
+  chanBufRaw: array 32832 (* val(int16, NumChannels * MaxTransferSize) + 64i2 *) of char
+  chanBuf: array 8 (* NumChannels *) of AnyPtr
+
+// the machine access of this module is the one of the Kernel, see DESIGN.md section 14
+
+procedure GetWord(adr: int32): int32
+begin
+  return Kernel.GetWord(adr)
+end GetWord
+
+procedure PutWord(adr, val_: int32)
+begin
+  Kernel.PutWord(adr, val_)
+end PutWord
+
+// Data Synchronization Barrier
+procedure DSB()
+begin
+  Kernel.Dsb()
+end DSB
+
+// Data Memory Barrier
+procedure DMB()
+begin
+  Kernel.Dmb()
+end DMB
+
+procedure CleanDCache(adr, size_: int32)
+begin
+  Kernel.FlushDCache(val(int32, ord(bset(usig(adr)) - {0..5})), size_ + 32)
+end CleanDCache
+
+procedure InvalidateDCache(adr, size_: int32)
+begin
+  Kernel.InvalidateDCache(val(int32, ord(bset(usig(adr)) - {0..5})), size_ + 32)
+end InvalidateDCache
+
+// Convert a virtual address to a bus address (set bits 30..31 for GPU/DMA access)
+procedure GetBusAdr(adr: int32): int32
+begin
+  return val(int32, ord(bset(usig(adr)) + {30,31}))
+end GetBusAdr
+
+procedure ReadReg(offset: int32): int32
+begin
+  return GetWord(USBBase + offset)
+end ReadReg
+
+procedure WriteReg(offset, val_: int32)
+begin
+  PutWord(USBBase + offset, val_)
+end WriteReg
+
+procedure SetBits(offset: int32; bits_: set)
+  var
+    v: int32
+begin
+  v := ReadReg(offset)
+  v := val(int32, ord(bset(usig(v)) + bits_))
+  WriteReg(offset, v)
+end SetBits
+
+procedure TestBits(offset: int32; bits_: set): boolean
+begin
+  return bset(usig(ReadReg(offset))) * bits_ # {}
+end TestBits
+
+procedure PrintHex(was: int32)
+  var
+    z, d, h, i: int32
+begin
+  z := 0
+  d := 16i1 * 16i1 * 16i1 * 16i1 * 16i1 * 16i1 * 16i1
+  for i := 0 to 7 do
+    h := band(obdiv(was, d), 15)
+    if (z = 1) or (h # 0) or (i = 7) then
+      z := 1
+      if h < 10 then
+        Kernel.WriteInt(h, 0)
+      else
+        Kernel.WriteChar(chr(val(int32, ord("A")) + h - 10))
+      end
+    end
+
+    d := asr(d, 4)
+  end
+end PrintHex
+
+procedure MilliWait(ms: int32)
+  var
+    t: Kernel.MilliTimer
+begin
+  Kernel.SetTimer(@t, ms)
+  repeat
+  until Kernel.Expired(@t)
+end MilliWait
+
+// Microsecond-precision busy wait using the ARM system timer
+procedure MicroWait(us: int32)
+  var
+    start: int32
+begin
+  start := GetWord(SysTimerCLO)
+  while GetWord(SysTimerCLO) - start < us do
+  end
+end MicroWait
+
+procedure MboxWriteMsg(data, channel: int32): boolean
+  var
+    t: Kernel.MilliTimer
+begin
+  DMB()
+  Kernel.SetTimer(@t, 200)
+  while bset(usig(GetWord(mboxBase + mboxStatusOfs))) * bset(usig(mboxFull)) # {} do
+    if Kernel.Expired(@t) then
+      return false
+    end
+  end
+
+  PutWord(mboxBase + mboxWriteOfs, val(int32, ord(bset(usig(data)) + bset(usig(channel)))))
+  DMB()
+  return true
+end MboxWriteMsg
+
+procedure MboxReadMsg(channel: int32; resp: pointer to int32): boolean
+  var
+    data: int32
+    t: Kernel.MilliTimer
+begin
+  Kernel.SetTimer(@t, 500)
+  loop
+    DMB()
+    while bset(usig(GetWord(mboxBase + mboxStatusOfs))) * bset(usig(mboxEmpty)) # {} do
+      if Kernel.Expired(@t) then
+        return false
+      end
+    end
+
+    data := GetWord(mboxBase + mboxReadOfs)
+    DMB()
+    if val(int32, ord(bset(usig(data)) * {0..3})) = channel then
+      resp^ := val(int32, ord(bset(usig(data)) - bset(usig(data)) * {0..3}))
+      return true
+    end
+
+    if Kernel.Expired(@t) then
+      return false
+    end
+  end
+  return false // TODO o2m: Micron requires a result on all control paths
+end MboxReadMsg
+
+// Power on the USB controller via the VideoCore mailbox property interface
+procedure PowerOnUSB(): boolean
+  var
+    mbuf: AnyPtr
+    resp, i: int32
+begin
+  mbuf := cast(AnyPtr, @mbufRaw[0])
+  mbuf := ptroff(AnyPtr{0}, val(int32, ord(bset(usig(val(int32, ord(mbuf)) + 63)) - {0..5})))
+  i := 0
+  PutWord(val(int32, ord(mbuf)) + i, 32) // total size
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, 0) // request code
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, tagSetPower) // tag: set power
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, 8) // value buffer size
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, 8) // request size
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, deviceUSB) // device: USB
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, 3) // state: on + wait
+  inc(i, 4)
+  PutWord(val(int32, ord(mbuf)) + i, tagEnd) // end tag
+  inc(i, 4)
+  CleanDCache(val(int32, ord(mbuf)), 32)
+
+  if ~MboxWriteMsg(GetBusAdr(val(int32, ord(mbuf))), mboxChanProp) then
+    return false
+  end
+  if ~MboxReadMsg(mboxChanProp, @resp) then
+    return false
+  end
+
+  InvalidateDCache(val(int32, ord(mbuf)), 32)
+  resp := GetWord(val(int32, ord(mbuf)) + 4)
+  if resp # val(int32, val(int32, 2147483648)) then
+    return false
+  end
+  resp := GetWord(val(int32, ord(mbuf)) + 24)
+  if bset(usig(resp)) * {0} = {} then
+    return false
+  end
+  return true
+end PowerOnUSB
+
+procedure AllocateChannel(con: Dwc2Controller): int16
+  var
+    i: int16
+begin
+  for i := 0 to NumChannels - 1i1 do
+    if ~(i in con.chanAllocated) then
+      con.chanAllocated := con.chanAllocated + {i}
+      return i
+    end
+  end
+
+  return -1
+end AllocateChannel
+
+procedure FreeChannel(con: Dwc2Controller; ch: int16)
+begin
+  if (ch >= 0) & (ch < NumChannels) then
+    con.chanAllocated := con.chanAllocated - {ch}
+  end
+end FreeChannel
+
+procedure WaitForBit(offset: int32; bit: int16; set_: boolean; ms: int32): boolean
+  var
+    t: Kernel.MilliTimer
+begin
+  Kernel.SetTimer(@t, ms)
+  loop
+    if set_ then
+      if TestBits(offset, {bit}) then
+        return true
+      end
+    else
+      if ~TestBits(offset, {bit}) then
+        return true
+      end
+    end
+
+    if Kernel.Expired(@t) then
+      return false
+    end
+  end
+  return false // TODO o2m: Micron requires a result on all control paths
+end WaitForBit
+
+procedure FlushTxFIFO(fifo: int32)
+  var
+    val_: int32
+begin
+  val_ := val(int32, ord({bRstTxfflsh} + bset(usig(sigc(shl(fifo, 6))))))
+  WriteReg(rGRSTCTL, val_)
+  if ~WaitForBit(rGRSTCTL, bRstTxfflsh, false, 100) then
+  end
+end FlushTxFIFO
+
+procedure FlushRxFIFO()
+begin
+  WriteReg(rGRSTCTL, val(int32, ord({bRstRxfflsh})))
+  if ~WaitForBit(rGRSTCTL, bRstRxfflsh, false, 100) then
+  end
+end FlushRxFIFO
+
+procedure ResetCore(): boolean
+begin
+  if ~WaitForBit(rGRSTCTL, bRstAhbidle, true, 100) then
+    return false
+  end
+  SetBits(rGRSTCTL, {bRstCsftrst})
+  if ~WaitForBit(rGRSTCTL, bRstCsftrst, false, 100) then
+    return false
+  end
+  MilliWait(100)
+  return true
+end ResetCore
+
+(* Initialize the DWC2 core: configure PHY, AHB, and USB settings.
+PHY configuration is done AFTER core reset (important for real hardware). *)
+procedure InitCore(): boolean
+  var
+    val_: int32
+begin
+  // Clear ULPI/VBUS/TermSel bits before reset
+  val_ := ReadReg(rGUSBCFG)
+  val_ := val(int32, ord(bset(usig(val_)) - {bUsbUlpiVbus,bUsbTermSel}))
+  WriteReg(rGUSBCFG, val_)
+
+  if ~ResetCore() then
+    return false
+  end
+
+  // Configure for internal UTMI+ PHY (clear ULPI selection bits)
+  val_ := ReadReg(rGUSBCFG)
+  val_ := val(int32, ord(bset(usig(val_)) - {bUsbUlpiSel,bUsbPhyIf,bUsbUlpiFsls,bUsbUlpiClk}))
+
+  WriteReg(rGUSBCFG, val_)
+
+  (* Configure AHB: disable global interrupts, enable DMA, enable wait for AXI writes,
+  clear AXI burst length bits 1-2 *)
+  val_ := ReadReg(rGAHBCFG)
+  val_ := val(int32, ord(bset(usig(val_)) - {bAhbGlblIntrEn,1,2} + {bAhbWaitAxi,bAhbDmaEn}))
+
+  WriteReg(rGAHBCFG, val_)
+
+  // Disable HNP and SRP (not needed for host mode)
+  val_ := ReadReg(rGUSBCFG)
+  val_ := val(int32, ord(bset(usig(val_)) - {bUsbHnp,bUsbSrp}))
+  WriteReg(rGUSBCFG, val_)
+  return true
+end InitCore
+
+(* Initialize the DWC2 host controller: configure host mode, FIFO sizes,
+and disable all channels *)
+procedure InitHost(): boolean
+  const
+    rPCGCCTL = 3584 // Power and Clock Gating Control register
+  var
+    val_, rxfsiz, nptxfsiz, i: int32
+begin
+  // Ensure PHY clocks are running (clear any power/clock gating)
+  WriteReg(rPCGCCTL, 0)
+
+  // Force host mode
+  val_ := ReadReg(rGUSBCFG)
+  val_ := val(int32, ord(bset(usig(val_)) + {bUsbForceHost}))
+  WriteReg(rGUSBCFG, val_)
+  MilliWait(50)
+
+  // High-Speed mode for root internal hub (clear FSLSSupp and FSLSPclkSel)
+  val_ := ReadReg(rHCFG)
+  val_ := val(int32, ord(bset(usig(val_)) - {0,1,2}))
+  WriteReg(rHCFG, val_)
+
+  // Configure FIFO sizes: Rx=1024, Non-periodic Tx=1024, Periodic Tx=1024
+  rxfsiz := 1024
+  nptxfsiz := 1024
+  WriteReg(rGRXFSIZ, rxfsiz)
+  WriteReg(rGNPTXFSIZ, val(int32, ord(bset(usig(sigc(shl(nptxfsiz, 16)))) + bset(usig(rxfsiz)))))
+
+  WriteReg(rGHPTXFSIZ, val(int32, ord(bset(usig(sigc(shl(nptxfsiz, 16)))) + bset(usig(rxfsiz + nptxfsiz)))))
+
+  FlushTxFIFO(16)
+  FlushRxFIFO()
+
+  // Explicitly disable all channels to clear bootloader state
+  for i := 0 to NumChannels - 1i1 do
+    val_ := ReadReg(rHCCHAR0 + i * chanStep)
+    val_ := val(int32, ord(bset(usig(val_)) + {bCharChdis,bCharChen}))
+    WriteReg(rHCCHAR0 + i * chanStep, val_)
+    WriteReg(rHCINT0 + i * chanStep, val(int32, ord({0..31})))
+  end
+
+  WriteReg(rHAINTMSK, 0)
+  WriteReg(rGINTSTS, val(int32, ord({0..31})))
+  return true
+end InitHost
+
+// Enable root port power
+procedure EnableRootPort(): boolean
+  var
+    val_: int32
+begin
+  val_ := ReadReg(rHPRT)
+  // Preserve status, clear W1C bits, set power
+  val_ := val(int32, ord(bset(usig(val_)) - {bPrtConnDet,bPrtEna,bPrtEnaChg,bPrtOcaChg} + {bPrtPwr}))
+
+  WriteReg(rHPRT, val_)
+  MilliWait(50)
+  return true
+end EnableRootPort
+
+(* Reset the root port and wait for it to become enabled.
+On real hardware, we must wait for HPRT.PrtEna to be set by the DWC2
+after de-asserting reset, then allow SOF frames to stabilize. *)
+procedure ResetRootPort(): boolean
+  var
+    val_: int32
+begin
+  // Assert port reset
+  val_ := ReadReg(rHPRT)
+  val_ := val(int32, ord(bset(usig(val_)) - {bPrtConnDet,bPrtEna,bPrtEnaChg,bPrtOcaChg} + {bPrtRst}))
+
+  WriteReg(rHPRT, val_)
+  MilliWait(60)
+
+  // De-assert port reset
+  val_ := ReadReg(rHPRT)
+  val_ := val(int32, ord(bset(usig(val_)) - {bPrtConnDet,bPrtEna,bPrtEnaChg,bPrtOcaChg,bPrtRst}))
+
+  WriteReg(rHPRT, val_)
+
+  // Wait for port to actually become enabled (up to 500ms)
+  if ~WaitForBit(rHPRT, bPrtEna, true, 500) then
+    return false
+  end
+
+  // Allow SOF frames to stabilize and device to settle
+  MilliWait(100)
+  return true
+end ResetRootPort
+
+(* Wait for a host channel transaction to complete.
+Returns the HCINT register contents indicating the result.
+On NAK with no split active, automatically re-enables the channel for retry.
+On error or timeout, flushes the Tx FIFO to clear stale data. *)
+procedure WaitForChannelComplete(ch: int16; timeoutUs: int32): set
+  var
+    chint: set
+    intofs, val_, splt, start: int32
+begin
+  intofs := rHCINT0 + ch * chanStep
+  start := GetWord(SysTimerCLO)
+  chint := {}
+
+  loop
+    chint := bset(usig(ReadReg(intofs)))
+
+    if bHcChhltd in chint then
+      // Channel has halted - check the reason
+      splt := ReadReg(rHCSPLT0 + ch * chanStep)
+      if (bHcNak in chint) & (bset(usig(splt)) * {31} = {}) then
+        // NAK on non-split transaction: clear NAK+Halt and re-enable channel
+        WriteReg(intofs, val(int32, ord({bHcNak,bHcChhltd})))
+        val_ := ReadReg(rHCCHAR0 + ch * chanStep)
+        val_ := val(int32, ord(bset(usig(val_)) + {bCharChen} - {bCharChdis}))
+        WriteReg(rHCCHAR0 + ch * chanStep, val_)
+      else
+        // Completion, error, or NAK during split: flush Tx FIFO if error
+        if ~(bHcXfercomp in chint) & ~(bHcAck in chint) & ~(bHcNyet in chint) & ~(bHcNak in chint) then
+
+          FlushTxFIFO(16)
+        end
+
+        exit
+      end
+    end
+
+    // Timeout: forcibly halt the channel
+    if GetWord(SysTimerCLO) - start > timeoutUs then
+      val_ := ReadReg(rHCCHAR0 + ch * chanStep)
+      val_ := val(int32, ord(bset(usig(val_)) + {bCharChdis,bCharChen}))
+      WriteReg(rHCCHAR0 + ch * chanStep, val_)
+      MicroWait(2000)
+      chint := bset(usig(ReadReg(intofs)))
+      FlushTxFIFO(16)
+      exit
+    end
+  end
+
+  WriteReg(intofs, val(int32, ord({0..31})))
+  return chint
+end WaitForChannelComplete
+
+(* Program and start a host channel for a USB transaction.
+Sets up HCCHAR, HCTSIZ, bounce buffer DMA, and enables the channel.
+isSplit: TRUE if this is part of a split transaction (affects odd/even frame scheduling).
+isLS: TRUE if the target device is low-speed (sets HCCHAR.LSdev bit). *)
+procedure StartChannel(ch: int16; dev: Usb.UsbDevice; endpoint, eptype: int16; dirIn: boolean; pid: int16; buffer: AnyPtr; buflen: int32; mps: int16; isSplit, isLS: boolean)
+
+  var
+    charVal, tsizVal, base, pktcnt: int32
+begin
+  base := ch * chanStep
+
+  (* DWC2 workaround: non-HS interrupt transfers use control endpoint type.
+  Both Linux dwc2 and Ultibo do this (Ultibo line 2877).  The hardware
+  has scheduling issues with LS/FS interrupt endpoints; treating them
+  as control transfers avoids odd/even frame problems. *)
+  if (eptype = eptInterrupt) & ~dev.HighSpeed then
+    eptype := eptControl
+  end
+
+  // Clear all pending interrupts and set interrupt mask
+  WriteReg(rHCINT0 + base, val(int32, ord({0..31})))
+  WriteReg(rHCINTMSK0 + base, val(int32, ord({bHcXfercomp,bHcChhltd,bHcAhberr,bHcStall,bHcNak,bHcAck,bHcNyet,bHcXacterr,bHcBblerr,bHcDatatglerr})))
+
+  // Build HCCHAR: MPS, endpoint number, direction, speed, type, multi-count, device address
+  charVal := mps
+  charVal := val(int32, ord(bset(usig(charVal)) + bset(usig(sigc(shl(val(int32, band(endpoint, 15)), 11))))))
+
+  if dirIn then
+    charVal := val(int32, ord(bset(usig(charVal)) + {bCharEpdirIn}))
+  end
+
+  if isLS then
+    charVal := val(int32, ord(bset(usig(charVal)) + {bCharLsdev}))
+  end
+
+  charVal := val(int32, ord(bset(usig(charVal)) + bset(usig(sigc(shl(val(int32, eptype), 18)))) + bset(usig(sigc(shl(val(int32, 1), 20))))))
+
+  charVal := val(int32, ord(bset(usig(charVal)) + bset(usig(sigc(shl(val(int32, dev.Address), 22))))))
+
+  // For periodic endpoints or split transactions, set odd/even frame bit
+  if (eptype = eptInterrupt) or (eptype = eptIso) or isSplit then
+    if TestBits(rHFNUM, {0}) then
+      charVal := val(int32, ord(bset(usig(charVal)) - {29}))
+    else
+      charVal := val(int32, ord(bset(usig(charVal)) + {29}))
+    end
+  end
+
+  WriteReg(rHCCHAR0 + base, charVal)
+
+  // Build HCTSIZ: transfer size, packet count, PID
+  if buflen > MaxTransferSize then
+    buflen := MaxTransferSize
+  end
+  if buflen > 0 then
+    pktcnt := obdiv(buflen + mps - 1, mps)
+  else
+    pktcnt := 1
+  end
+  tsizVal := val(int32, ord(bset(usig(buflen)) * bset(usig(tsizXfersizeMask))))
+  tsizVal := val(int32, ord(bset(usig(tsizVal)) + bset(usig(sigc(shl(pktcnt, 19)))) + bset(usig(sigc(shl(val(int32, pid), 29))))))
+
+  WriteReg(rHCTSIZ0 + base, tsizVal)
+
+  // Set up bounce buffer: copy out-data to DMA buffer or invalidate cache for in-data
+  if buflen > 0 then
+    if ~dirIn then
+      if buffer # nil then
+        SYS.MOVE(buffer, chanBuf[ch], buflen)
+      end
+      CleanDCache(val(int32, ord(chanBuf[ch])), buflen)
+    else
+      InvalidateDCache(val(int32, ord(chanBuf[ch])), buflen)
+    end
+  end
+
+  // Set DMA address and enable the channel
+  WriteReg(rHCDMA0 + base, GetBusAdr(val(int32, ord(chanBuf[ch]))))
+  DSB()
+  charVal := ReadReg(rHCCHAR0 + base)
+  charVal := val(int32, ord(bset(usig(charVal)) + {bCharChen} - {bCharChdis}))
+  WriteReg(rHCCHAR0 + base, charVal)
+  DSB()
+end StartChannel
+
+(* Determine if a device requires split transactions.
+Returns TRUE if the device is not high-speed and is behind a high-speed hub
+(i.e. has a parent hub that is high-speed).
+Also returns the hub address and port number needed for HCSPLIT. *)
+procedure GetSplitInfo(dev: Usb.UsbDevice; hubAddr, hubPort: pointer to int16): boolean
+  var
+    p, d: Usb.UsbDevice
+begin
+  if (dev = nil) or dev.HighSpeed then
+    return false
+  end
+  // Walk up the parent chain to find the nearest high-speed hub
+  d := dev
+  p := d.Parent
+  while (p # nil) & (p # p.Parent) & ~p.HighSpeed do
+    d := p
+    p := p.Parent
+  end
+  if (p # nil) & (p # p.Parent) & p.HighSpeed then
+    hubAddr^ := p.Address
+    hubPort^ := d.Port + 1
+    return true
+  end
+
+  return false
+end GetSplitInfo
+
+(* Execute a control/bulk/interrupt transfer with automatic split transaction handling.
+For non-split devices, this is a simple StartChannel + WaitForChannelComplete.
+For split devices, this performs the start-split / complete-split protocol:
+1. Send start-split, wait for ACK from hub
+2. Send complete-split, wait for transfer completion
+3. Handle NYET (hub still processing) and NAK (device busy) retries *)
+procedure ExecuteControlTransfer(ch: int16; req: Usb.UsbTReq; endpoint, eptype: int16; dirIn: boolean; pid: int16; buffer: AnyPtr; buflen: int32; mps: int16; timeout: int32): set
+
+  var
+    isSplit: boolean
+    ssplitVal, csplitVal: int32
+    chint: set
+    hubAddr, hubPort: int16
+    startUs: int32
+    csplitPid, nyetCount: int16
+begin
+  chint := {}
+  startUs := GetWord(SysTimerCLO)
+  isSplit := GetSplitInfo(req.Device, @hubAddr, @hubPort)
+
+  if isSplit then
+    // Build HCSPLIT register values for start-split and complete-split
+    hubAddr := band(hubAddr, 127)
+    hubPort := band(hubPort, 127)
+    ssplitVal := val(int32, ord({31,15,14} + bset(usig(sigc(shl(val(int32, hubAddr), 7)))) + bset(usig(hubPort))))
+
+    ssplitVal := val(int32, ord(bset(usig(ssplitVal)) - {16})) // clear complete-split bit
+    csplitVal := val(int32, ord(bset(usig(ssplitVal)) + {16})) // set complete-split bit
+
+    loop
+      // Check overall timeout
+      if GetWord(SysTimerCLO) - startUs > timeout * 1000 then
+        return chint
+      end
+
+      // Start-split
+      WriteReg(rHCSPLT0 + ch * chanStep, ssplitVal)
+      StartChannel(ch, req.Device, endpoint, eptype, dirIn, pid, buffer, buflen, mps, isSplit, req.Device.LowSpeed)
+
+      chint := WaitForChannelComplete(ch, timeout * 1000)
+
+      if bHcXfercomp in chint then
+        return chint
+      end
+      if ~(bHcAck in chint) then
+        return chint
+      end
+
+      // Hub accepted the start-split. Complete-split
+      MicroWait(150)
+      nyetCount := 0
+
+      loop
+        WriteReg(rHCSPLT0 + ch * chanStep, csplitVal)
+        csplitPid := pid
+        if ~dirIn then
+          csplitPid := pidData0
+        end
+
+        if ~dirIn then
+          StartChannel(ch, req.Device, endpoint, eptype, dirIn, csplitPid, nil, 0, mps, isSplit, req.Device.LowSpeed)
+
+        else
+          StartChannel(ch, req.Device, endpoint, eptype, dirIn, csplitPid, buffer, buflen, mps, isSplit, req.Device.LowSpeed)
+        end
+
+        chint := WaitForChannelComplete(ch, timeout * 1000)
+
+        if bHcXfercomp in chint then
+          return chint
+        end
+        if bHcNyet in chint then
+          // Hub still processing, retry complete-split
+          inc(nyetCount)
+          if nyetCount > 200 then
+            return chint
+          end
+          MicroWait(20)
+        elsif bHcNak in chint then
+          // Device NAKed via hub, retry from start-split
+          exit
+        else
+          return chint // Error: Stall, XactErr, etc.
+        end
+      end
+    end
+
+  else
+    // Non-split: simple single transaction
+    WriteReg(rHCSPLT0 + ch * chanStep, 0)
+    StartChannel(ch, req.Device, endpoint, eptype, dirIn, pid, buffer, buflen, mps, isSplit, req.Device.LowSpeed)
+
+    return WaitForChannelComplete(ch, timeout * 1000)
+  end
+  return {} // TODO o2m: Micron requires a result on all control paths
+end ExecuteControlTransfer
+
+(* Execute a USB control transfer (Setup -> Data -> Status phases).
+Handles split transactions transparently via ExecuteControlTransfer. *)
+procedure DoControlTransfer(con: Dwc2Controller; req: Usb.UsbTReq): set
+  var
+    ch: int16
+    chint, status: set
+    pid: int16
+    dirIn: boolean
+    mps: int16
+    restlen, curlen: int32
+    databuf: AnyPtr
+    datatoggle: boolean
+    timeout: int32
+    c0: char
+begin
+  ch := AllocateChannel(con)
+  if ch = -1 then
+    return Usb.ResInternal
+  end
+
+  mps := req.Device.Descriptor.bMaxPacketSize0
+  if mps = 0 then
+    mps := 8
+  end
+  // High-speed devices at address 0 use 64-byte max packet size
+  if req.Device.HighSpeed & (mps = 8) & (req.Device.Address = 0) then
+    mps := 64
+  end
+  // Extra settle time for non-high-speed devices at address 0
+  if (req.Device.Address = 0) & ~req.Device.HighSpeed then
+    MilliWait(50)
+  end
+
+  timeout := req.Timeout
+  if timeout = 0 then
+    timeout := 5000
+  end
+  if timeout = -1 then
+    timeout := 30000
+  end
+
+  c0 := cast(CharPtr, req.ControlMessage (* TODO o2m: 'ControlMessage' is an address filled by the Oberon linker/loader; Oberon: SYSTEM.GET(req.ControlMessage, c0); *))^
+
+  // Setup phase
+  SYS.MOVE(req.ControlMessage (* TODO o2m: 'ControlMessage' is an address filled by the Oberon linker/loader; Oberon: SYSTEM.MOVE(req.ControlMessage, chanBuf[ch], 8); *), chanBuf[ch], 8)
+  CleanDCache(val(int32, ord(chanBuf[ch])), 8)
+  chint := ExecuteControlTransfer(ch, req, band(req.Endpoint, 15), eptControl, false, pidSetup, nil, 8, mps, timeout)
+
+  if ~(bHcXfercomp in chint) then
+    FreeChannel(con, ch)
+    return Usb.ResCRCTimeout
+  end
+
+  // Data phase (if any)
+  if req.BufferLen > 0 then
+    dirIn := bset(val(uint32, ord(c0))) * {7} # {}
+    datatoggle := true
+    restlen := req.BufferLen
+    databuf := req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: restlen := req.BufferLen; databuf := req.Buffer; *)
+
+    while restlen > 0 do
+      if restlen > mps then
+        curlen := mps
+      else
+        curlen := restlen
+      end
+      if datatoggle then
+        pid := pidData1
+      else
+        pid := pidData0
+      end
+      chint := ExecuteControlTransfer(ch, req, band(req.Endpoint, 15), eptControl, dirIn, pid, databuf, curlen, mps, timeout)
+
+      if dirIn & (bHcXfercomp in chint) & (databuf # nil) then
+        InvalidateDCache(val(int32, ord(chanBuf[ch])), curlen)
+        SYS.MOVE(chanBuf[ch], databuf, curlen)
+      end
+
+      if ~(bHcXfercomp in chint) then
+        FreeChannel(con, ch)
+        return Usb.ResCRCTimeout
+      end
+
+      datatoggle := ~datatoggle
+      inc(databuf, curlen)
+      dec(restlen, curlen)
+    end
+  end
+
+  // Status phase (direction is opposite of data phase)
+  if req.BufferLen > 0 then
+    dirIn := ~(bset(val(uint32, ord(c0))) * {7} # {})
+  else
+    dirIn := true
+  end
+
+  chint := ExecuteControlTransfer(ch, req, band(req.Endpoint, 15), eptControl, dirIn, pidData1, nil, 0, mps, timeout)
+
+  FreeChannel(con, ch)
+
+  if bHcXfercomp in chint then
+    return Usb.ResOK
+  else
+    return Usb.ResCRCTimeout
+  end
+  return {} // TODO o2m: Micron requires a result on all control paths
+end DoControlTransfer
+
+(* Execute a USB bulk transfer.
+Splits large transfers into max-packet-size chunks.
+Handles split transactions transparently via ExecuteControlTransfer. *)
+procedure DoBulkTransfer(con: Dwc2Controller; req: Usb.UsbTReq): set
+  var
+    ch, pid, pipesize: int16
+    chint: set
+    dirIn, datatoggle: boolean
+    restlen, curlen: int32
+    databuf: AnyPtr
+    timeout: int32
+begin
+  ch := AllocateChannel(con)
+  if ch = -1 then
+    return Usb.ResInternal
+  end
+
+  dirIn := bset(usig(req.Endpoint)) * {7} # {}
+  if dirIn then
+    datatoggle := req.Device.DataToggleIn[band(req.Endpoint, 15)]
+    pipesize := req.Device.MaxPacketSizeIn[band(req.Endpoint, 15)]
+  else
+    datatoggle := req.Device.DataToggleOut[band(req.Endpoint, 15)]
+    pipesize := req.Device.MaxPacketSizeOut[band(req.Endpoint, 15)]
+  end
+
+  if pipesize = 0 then
+    pipesize := 8
+  end
+
+  timeout := req.Timeout
+  if timeout = 0 then
+    timeout := 5000
+  end
+  if timeout = -1 then
+    timeout := 30000
+  end
+  restlen := req.BufferLen
+  databuf := req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: restlen := req.BufferLen; databuf := req.Buffer; *)
+
+  while restlen > 0 do
+    if restlen > pipesize then
+      curlen := pipesize
+    else
+      curlen := restlen
+    end
+    if datatoggle then
+      pid := pidData1
+    else
+      pid := pidData0
+    end
+    chint := ExecuteControlTransfer(ch, req, band(req.Endpoint, 15), eptBulk, dirIn, pid, databuf, curlen, pipesize, timeout)
+
+    if dirIn & (bHcXfercomp in chint) & (databuf # nil) then
+      InvalidateDCache(val(int32, ord(chanBuf[ch])), curlen)
+      SYS.MOVE(chanBuf[ch], databuf, curlen)
+    end
+
+    if ~(bHcXfercomp in chint) then
+      if bHcNak in chint then
+        MicroWait(50) // NAK: brief retry delay
+      else
+        if dirIn then
+          req.Device.DataToggleIn[band(req.Endpoint, 15)] := datatoggle
+        else
+          req.Device.DataToggleOut[band(req.Endpoint, 15)] := datatoggle
+        end
+        FreeChannel(con, ch)
+        return Usb.ResCRCTimeout
+      end
+
+    else
+      datatoggle := ~datatoggle
+      inc(databuf, curlen)
+      dec(restlen, curlen)
+    end
+  end
+
+  if dirIn then
+    req.Device.DataToggleIn[band(req.Endpoint, 15)] := datatoggle
+  else
+    req.Device.DataToggleOut[band(req.Endpoint, 15)] := datatoggle
+  end
+  FreeChannel(con, ch)
+  return Usb.ResOK
+end DoBulkTransfer
+
+(* QEMU async path only: (re)arm the host channel of an interrupt IN/OUT
+endpoint and leave it running.  Programs the channel exactly like a
+non-split interrupt transaction; the completion is picked up later by the
+non-blocking status read in UpcallProbeTrans. *)
+procedure ArmInterruptChannel(req: Usb.UsbTReq; ch: int16)
+  var
+    dirIn, datatoggle: boolean
+    pid, pipesize: int16
+begin
+  dirIn := bset(usig(req.Endpoint)) * {7} # {}
+  if dirIn then
+    datatoggle := req.Device.DataToggleIn[band(req.Endpoint, 15)]
+    pipesize := req.Device.MaxPacketSizeIn[band(req.Endpoint, 15)]
+  else
+    datatoggle := req.Device.DataToggleOut[band(req.Endpoint, 15)]
+    pipesize := req.Device.MaxPacketSizeOut[band(req.Endpoint, 15)]
+  end
+
+  if pipesize = 0 then
+    pipesize := 8
+  end
+  if datatoggle then
+    pid := pidData1
+  else
+    pid := pidData0
+  end
+  WriteReg(rHCSPLT0 + ch * chanStep, 0)
+  StartChannel(ch, req.Device, band(req.Endpoint, 15), eptInterrupt, dirIn, pid, req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: dirIn, pid, req.Buffer, req.BufferLen, pipesize, FALSE, req.Device.LowSpeed) *), req.BufferLen, pipesize, false, req.Device.LowSpeed)
+end ArmInterruptChannel
+
+(* Set up an asynchronous interrupt transfer.
+Allocates a channel and schedules the first poll based on IRQInterval. *)
+procedure PrepareAsyncInterrupt(con: Dwc2Controller; req: Usb.UsbTReq): set
+  var
+    ch: int16
+    spec: Dwc2ConSpec
+begin
+  ch := AllocateChannel(con)
+  if ch = -1 then
+    return Usb.ResInternal
+  end
+
+  newgc(spec)
+  spec.chan := ch
+  req.ConSpec := spec
+  req.Status := Usb.ResInProgress
+  req.next := con.TReqList
+  con.TReqList := req
+
+  if qemuMode then
+    ArmInterruptChannel(req, ch)
+  else
+    // Schedule first poll
+    spec.nextPoll := GetWord(SysTimerCLO) + req.IRQInterval * 1000
+  end
+
+  return Usb.ResInProgress
+end PrepareAsyncInterrupt
+
+procedure UpcallReset(con: Usb.UsbController)
+  var
+    val_, spd: int32
+begin
+  case con of
+  | Dwc2Controller:
+    if ResetRootPort() then
+      val_ := ReadReg(rHPRT)
+      spd := band(asr(val_, 17), 3)
+      con.RootHub.HighSpeed := spd = spdHigh
+      con.RootHub.LowSpeed := spd = spdLow
+    end
+  end
+end UpcallReset
+
+procedure UpcallGetPortStatus(con: Usb.UsbController; port: int16): set
+  var
+    val_: int32
+    status: set
+    spd: int32
+begin
+  status := {}
+  val_ := ReadReg(rHPRT)
+  if bset(usig(val_)) * {bPrtConn} # {} then
+    status := status + Usb.PortStatusDevicePresent
+  end
+  if bset(usig(val_)) * {bPrtEna} # {} then
+    status := status + Usb.PortStatusEnabled
+  end
+  if bset(usig(val_)) * {bPrtRst} # {} then
+    status := status + Usb.PortStatusReset
+  end
+  spd := band(asr(val_, 17), 3)
+  if spd = spdLow then
+    status := status + Usb.PortStatusLowSpeed
+  elsif spd = spdHigh then
+    status := status + Usb.PortStatusHighSpeed
+  end
+  return status
+end UpcallGetPortStatus
+
+procedure UpcallGetPortCount(con: Usb.UsbController): int16
+begin
+  return 1
+end UpcallGetPortCount
+
+procedure UpcallEnablePort(con: Usb.UsbController; port: int16)
+  var
+    val_, spd: int32
+    i: int16
+begin
+  case con of
+  | Dwc2Controller:
+    // Halt all channels and flush FIFOs before re-enabling port
+    for i := 0 to NumChannels - 1i1 do
+      val_ := ReadReg(rHCCHAR0 + i * chanStep)
+      val_ := val(int32, ord(bset(usig(val_)) + {bCharChdis,bCharChen}))
+      WriteReg(rHCCHAR0 + i * chanStep, val_)
+      MicroWait(2000)
+      WriteReg(rHCINT0 + i * chanStep, val(int32, ord({0..31})))
+    end
+
+    con.chanAllocated := {}
+    FlushTxFIFO(16)
+    FlushRxFIFO()
+
+    if ResetRootPort() then
+      val_ := ReadReg(rHPRT)
+      spd := band(asr(val_, 17), 3)
+      con.RootHub.HighSpeed := spd = spdHigh
+      con.RootHub.LowSpeed := spd = spdLow
+    end
+  end
+end UpcallEnablePort
+
+procedure UpcallDisablePort(con: Usb.UsbController; port: int16)
+  var
+    val_: int32
+begin
+  val_ := ReadReg(rHPRT)
+  // W1C: write 1 to PrtEna to disable it; clear other W1C bits to avoid side effects
+  val_ := val(int32, ord(bset(usig(val_)) - {bPrtConnDet,bPrtEnaChg,bPrtOcaChg} + {bPrtEna}))
+
+  WriteReg(rHPRT, val_)
+end UpcallDisablePort
+
+// Dispatch a transfer request to the appropriate handler
+procedure UpcallSendReq(con: Usb.UsbController; req: Usb.UsbTReq)
+begin
+  case con of
+  | Dwc2Controller:
+    if req.Typ = Usb.TransferControl then
+      req.Status := DoControlTransfer(con, req)
+    elsif req.Typ = Usb.TransferBulk then
+      req.Status := DoBulkTransfer(con, req)
+    elsif req.Typ = Usb.TransferInterrupt then
+      if req.Timeout # 0 then
+        req.Status := Usb.ResInternal
+      else
+        req.Status := PrepareAsyncInterrupt(con, req)
+      end
+    else
+      req.Status := Usb.ResInternal
+    end
+  end
+end UpcallSendReq
+
+(* Poll an async interrupt transfer for completion.
+Uses timer-based polling (nextPoll) to respect the device's IRQ interval.
+For split transactions, performs the full start-split / complete-split protocol.
+For non-split devices, does a simple channel transaction. *)
+procedure UpcallProbeTrans(con: Usb.UsbController; req: Usb.UsbTReq)
+  var
+    spec: Dwc2ConSpec
+    chint: set
+    dirIn, datatoggle, isSplit: boolean
+    pid, pipesize, csplitPid, ch, nyetCount, hubAddr, hubPort: int16
+    timeoutUs, ssplitVal, csplitVal, intofs: int32
+begin
+  if req.ConSpec = nil then
+    req.Status := Usb.ResInternal
+    return
+  end
+  spec := req.ConSpec(Dwc2ConSpec)
+
+  if qemuMode then
+    (* the channel is already running.  Just read its interrupt
+    status register (non-blocking) and act on it. *)
+    intofs := rHCINT0 + spec.chan * chanStep
+    chint := bset(usig(ReadReg(intofs)))
+    if (bHcXfercomp in chint) or (bHcStall in chint) or (bHcAhberr in chint) or (bHcBblerr in chint) then
+
+      WriteReg(intofs, val(int32, ord({0..31})))
+      if bHcXfercomp in chint then
+        req.Status := Usb.ResOK
+        dirIn := bset(usig(req.Endpoint)) * {7} # {}
+        if dirIn then
+          if (req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: IF (req.Buffer # 0) & (req.BufferLen > 0) THEN *) # nil) & (req.BufferLen > 0) then
+            InvalidateDCache(val(int32, ord(chanBuf[spec.chan])), req.BufferLen)
+            SYS.MOVE(chanBuf[spec.chan], req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: SYSTEM.MOVE(chanBuf[spec.chan], req.Buffer, req.BufferLen) *), req.BufferLen)
+          end
+
+          req.Device.DataToggleIn[band(req.Endpoint, 15)] := ~req.Device.DataToggleIn[band(req.Endpoint, 15)]
+
+        else
+          req.Device.DataToggleOut[band(req.Endpoint, 15)] := ~req.Device.DataToggleOut[band(req.Endpoint, 15)]
+        end
+
+      else
+        req.Status := Usb.ResCRCTimeout
+      end
+
+    elsif bHcChhltd in chint then
+      (* Halted: on NAK (no data yet) re-arm and stay in progress; any other
+      halt is treated as a transient error and the channel is re-armed. *)
+      WriteReg(intofs, val(int32, ord({0..31})))
+      ArmInterruptChannel(req, spec.chan)
+    end
+
+    // else: still in progress, leave status unchanged
+    return
+  end
+
+  // Check if it's time to poll yet
+  if GetWord(SysTimerCLO) - spec.nextPoll < 0 then
+    return
+  end
+
+  ch := spec.chan
+  dirIn := bset(usig(req.Endpoint)) * {7} # {}
+  if dirIn then
+    datatoggle := req.Device.DataToggleIn[band(req.Endpoint, 15)]
+    pipesize := req.Device.MaxPacketSizeIn[band(req.Endpoint, 15)]
+  else
+    datatoggle := req.Device.DataToggleOut[band(req.Endpoint, 15)]
+    pipesize := req.Device.MaxPacketSizeOut[band(req.Endpoint, 15)]
+  end
+
+  if pipesize = 0 then
+    pipesize := 8
+  end
+  if datatoggle then
+    pid := pidData1
+  else
+    pid := pidData0
+  end
+
+  timeoutUs := 5000
+  isSplit := GetSplitInfo(req.Device, @hubAddr, @hubPort)
+
+  if isSplit then
+    // Split transaction polling for devices behind a high-speed hub
+    hubAddr := band(hubAddr, 127)
+    hubPort := band(hubPort, 127)
+    ssplitVal := val(int32, ord({31,15,14} + bset(usig(sigc(shl(val(int32, hubAddr), 7)))) + bset(usig(hubPort))))
+
+    ssplitVal := val(int32, ord(bset(usig(ssplitVal)) - {16}))
+    csplitVal := val(int32, ord(bset(usig(ssplitVal)) + {16}))
+
+    // Phase 1: Start-split
+    WriteReg(rHCSPLT0 + ch * chanStep, ssplitVal)
+    StartChannel(ch, req.Device, band(req.Endpoint, 15), eptInterrupt, dirIn, pid, req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: req.Buffer, req.BufferLen, pipesize, TRUE, req.Device.LowSpeed); *), req.BufferLen, pipesize, true, req.Device.LowSpeed)
+
+    chint := WaitForChannelComplete(ch, timeoutUs)
+
+    if bHcXfercomp in chint then
+      // Immediate completion (unlikely but possible)
+      req.Status := Usb.ResOK
+      if dirIn & (req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: IF dirIn & (req.Buffer # 0) & (req.BufferLen > 0) THEN *) # nil) & (req.BufferLen > 0) then
+        InvalidateDCache(val(int32, ord(chanBuf[ch])), req.BufferLen)
+        SYS.MOVE(chanBuf[ch], req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: SYSTEM.MOVE(chanBuf[ch], req.Buffer, req.BufferLen) *), req.BufferLen)
+      end
+
+      if dirIn then
+        req.Device.DataToggleIn[band(req.Endpoint, 15)] := ~datatoggle
+      else
+        req.Device.DataToggleOut[band(req.Endpoint, 15)] := ~datatoggle
+      end
+      return
+    end
+
+    if ~(bHcAck in chint) then
+      // Hub did not accept start-split, reschedule
+      spec.nextPoll := GetWord(SysTimerCLO) + req.IRQInterval * 1000
+      return
+    end
+
+    // Phase 2: Complete-split (hub accepted, now wait for device data)
+    MicroWait(125)
+    nyetCount := 0
+
+    loop
+      WriteReg(rHCSPLT0 + ch * chanStep, csplitVal)
+      csplitPid := pid
+      if ~dirIn then
+        csplitPid := pidData0
+      end
+
+      if ~dirIn then
+        StartChannel(ch, req.Device, band(req.Endpoint, 15), eptInterrupt, dirIn, csplitPid, nil, 0, pipesize, true, req.Device.LowSpeed)
+
+      else
+        StartChannel(ch, req.Device, band(req.Endpoint, 15), eptInterrupt, dirIn, csplitPid, req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: csplitPid, req.Buffer, req.BufferLen, pipesize, TRUE, req.Device.LowSpeed) *), req.BufferLen, pipesize, true, req.Device.LowSpeed)
+      end
+
+      chint := WaitForChannelComplete(ch, timeoutUs)
+
+      if bHcXfercomp in chint then
+        // Transfer complete - data received
+        req.Status := Usb.ResOK
+        if dirIn & (req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: IF dirIn & (req.Buffer # 0) & (req.BufferLen > 0) THEN *) # nil) & (req.BufferLen > 0) then
+          InvalidateDCache(val(int32, ord(chanBuf[ch])), req.BufferLen)
+          SYS.MOVE(chanBuf[ch], req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: SYSTEM.MOVE(chanBuf[ch], req.Buffer, req.BufferLen) *), req.BufferLen)
+        end
+
+        if dirIn then
+          req.Device.DataToggleIn[band(req.Endpoint, 15)] := ~datatoggle
+        else
+          req.Device.DataToggleOut[band(req.Endpoint, 15)] := ~datatoggle
+        end
+        return
+      end
+
+      if bHcNyet in chint then
+        // Hub still processing, retry complete-split
+        inc(nyetCount)
+        if nyetCount > 20 then
+          spec.nextPoll := GetWord(SysTimerCLO) + req.IRQInterval * 1000
+          return
+        end
+
+        MicroWait(100)
+      else
+        // NAK or error, reschedule
+        spec.nextPoll := GetWord(SysTimerCLO) + req.IRQInterval * 1000
+        return
+      end
+    end
+
+  else
+    // Non-split: direct interrupt poll
+    WriteReg(rHCSPLT0 + ch * chanStep, 0)
+    StartChannel(ch, req.Device, band(req.Endpoint, 15), eptInterrupt, dirIn, pid, req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: req.Buffer, req.BufferLen, pipesize, FALSE, req.Device.LowSpeed); *), req.BufferLen, pipesize, false, req.Device.LowSpeed)
+
+    chint := WaitForChannelComplete(ch, timeoutUs)
+
+    if bHcXfercomp in chint then
+      req.Status := Usb.ResOK
+      if dirIn & (req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: IF dirIn & (req.Buffer # 0) & (req.BufferLen > 0) THEN *) # nil) & (req.BufferLen > 0) then
+        InvalidateDCache(val(int32, ord(chanBuf[ch])), req.BufferLen)
+        SYS.MOVE(chanBuf[ch], req.Buffer (* TODO o2m: 'Buffer' is an address filled by the Oberon linker/loader; Oberon: SYSTEM.MOVE(chanBuf[ch], req.Buffer, req.BufferLen) *), req.BufferLen)
+      end
+
+      if dirIn then
+        req.Device.DataToggleIn[band(req.Endpoint, 15)] := ~datatoggle
+      else
+        req.Device.DataToggleOut[band(req.Endpoint, 15)] := ~datatoggle
+      end
+    else
+      // No data yet, reschedule
+      spec.nextPoll := GetWord(SysTimerCLO) + req.IRQInterval * 1000
+    end
+  end
+end UpcallProbeTrans
+
+// Cancel and clean up an async interrupt transfer
+procedure UpcallDeleteTrans(con: Usb.UsbController; req: Usb.UsbTReq)
+  var
+    spec: Dwc2ConSpec
+    reqtmp: Usb.UsbTReq
+    val_: int32
+begin
+  if req.ConSpec = nil then
+    return
+  end
+  case con of
+  | Dwc2Controller:
+    spec := req.ConSpec(Dwc2ConSpec)
+    if spec.chan >= 0 then
+      // Halt the channel
+      val_ := ReadReg(rHCCHAR0 + spec.chan * chanStep)
+      val_ := val(int32, ord(bset(usig(val_)) + {bCharChdis,bCharChen}))
+      WriteReg(rHCCHAR0 + spec.chan * chanStep, val_)
+      MilliWait(2)
+      WriteReg(rHCINT0 + spec.chan * chanStep, val(int32, ord({0..31})))
+      FreeChannel(con, spec.chan)
+    end
+
+    // Remove from linked list
+    reqtmp := con.TReqList
+    if reqtmp = req then
+      con.TReqList := req.next
+    else
+      while (reqtmp # nil) & (reqtmp.next # req) do
+        reqtmp := reqtmp.next
+      end
+      if reqtmp # nil then
+        reqtmp.next := req.next
+      end
+    end
+
+    req.ConSpec := nil
+  end
+end UpcallDeleteTrans
+
+(* Restart an async interrupt transfer after the previous one completed.
+Reschedules the next poll based on the device's IRQ interval. *)
+procedure UpcallRestartInterrupt(con: Usb.UsbController; req: Usb.UsbTReq)
+  var
+    spec: Dwc2ConSpec
+begin
+  if req.Typ # Usb.TransferInterrupt then
+    halt(303)
+  end
+  if req.ConSpec = nil then
+    req.Status := Usb.ResInternal
+    return
+  end
+  if req.Status * Usb.ResInProgress # {} then
+    return
+  end
+
+  spec := req.ConSpec(Dwc2ConSpec)
+  if qemuMode then
+    // re-arm the channel immediately
+    req.Status := Usb.ResInProgress
+    ArmInterruptChannel(req, spec.chan)
+  else
+    spec.nextPoll := GetWord(SysTimerCLO) + req.IRQInterval * 1000
+    req.Status := Usb.ResInProgress
+  end
+end UpcallRestartInterrupt
+
+procedure InitController(): boolean
+  var
+    con: Dwc2Controller
+    vendorId: int32
+    base: AnyPtr
+    i: int32
+    s: array 16 of char
+begin
+  if ControllerCount >= MaxControllers then
+    return false
+  end
+
+  Kernel.GetConfig("Qemu", @s, 16)
+  qemuMode := (s[0] # 0X) & (s # "0")
+  if qemuMode then
+    Kernel.WriteString("UsbDriver: Qemu mode, async interrupt handling enabled")
+    Kernel.WriteLn()
+  end
+
+  // Set up per-channel DMA bounce buffers, 64-byte aligned
+  base := cast(AnyPtr, @chanBufRaw[0])
+  base := ptroff(AnyPtr{0}, val(int32, ord(bset(usig(val(int32, ord(base)) + 63)) - {0..5})))
+  for i := 0 to NumChannels - 1i1 do
+    chanBuf[i] := base
+    inc(chanBuf[i], i * MaxTransferSize)
+  end
+
+  DMB()
+  if ~PowerOnUSB() then
+  end
+  MilliWait(100)
+
+  // Verify DWC2 vendor ID
+  vendorId := ReadReg(rGVENDORID)
+  if val(int32, ord(bset(usig(vendorId)) * {16..31})) # 1330905088 then
+    return false
+  end
+
+  if ~InitCore() then
+    return false
+  end
+  if ~InitHost() then
+    return false
+  end
+  if ~EnableRootPort() then
+    return false
+  end
+  MilliWait(200)
+
+  // Create and register the controller object
+  newgc(con)
+  con.OpReset := UpcallReset
+  con.OpEnablePort := UpcallEnablePort
+  con.OpDisablePort := UpcallDisablePort
+  con.OpGetPortStatus := UpcallGetPortStatus
+  con.OpGetPortCount := UpcallGetPortCount
+  con.OpSendReq := UpcallSendReq
+  con.OpProbeTrans := UpcallProbeTrans
+  con.OpDeleteTrans := UpcallDeleteTrans
+  con.OpRestartInterrupt := UpcallRestartInterrupt
+  con.idx := ControllerCount
+  con.portCount := 1
+  con.chanAllocated := {}
+  con.TReqList := nil
+  inc(ControllerCount)
+  FirstController := con
+  Usb.RegisterController(con)
+
+  (* Root hub speed is set by UpcallEnablePort after port reset.
+  Do NOT hardcode HighSpeed here; on Pi Zero 2 W there is no internal
+  LAN9514 hub, so the root port may negotiate at FS or LS. *)
+  DMB()
+  return true
+end InitController
+
+// Shutdown: halt all channels and unregister the controller
+procedure Cleanup()
+  var
+    i: int16
+    val_: int32
+begin
+  if FirstController # nil then
+    for i := 0 to NumChannels - 1i1 do
+      val_ := ReadReg(rHCCHAR0 + i * chanStep)
+      val_ := val(int32, ord(bset(usig(val_)) + {bCharChdis,bCharChen}))
+      WriteReg(rHCCHAR0 + i * chanStep, val_)
+      WriteReg(rHCINT0 + i * chanStep, val(int32, ord({0..31})))
+    end
+
+    Usb.RemoveController(FirstController)
+  end
+end Cleanup
+
+procedure Init*()
+begin
+  if ControllerCount # 0 then
+    return
+  end
+  if InitController() then
+  end
+end Init
+
+type CMD_ = procedure()
+
+procedure cmd_*(i: int32; name: ^array 32 of char): CMD_
+begin
+  if i = 0 then if name # nil then name^ := "Init" end return Init end
+  return nil
+end cmd_
+
+begin
+  Modules.Register("UsbDriver", cmd_)
+  ControllerCount := 0
+  FirstController := nil
+  qemuMode := false
+  Kernel.InstallTermHandler(Cleanup)
+  Init()
+end UsbDriver.
